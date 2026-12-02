@@ -82,8 +82,8 @@ jobs:
           merge=false
           held=""
           IFS=',' read -ra holds <<< "$HOLD"
-          IFS=',' read -ra names <<< "$NAMES"
-          for n in "${names[@]}"; do
+          IFS=',' read -ra dep_names <<< "$NAMES"
+          for n in "${dep_names[@]}"; do
             n="${n# }"
             for h in "${holds[@]}"; do
               h="${h# }"; h="${h% }"
