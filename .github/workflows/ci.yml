@@ -39,6 +39,8 @@ jobs:
       statuses: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - uses: ./actions/setup-go
         with:
@@ -62,3 +64,12 @@ jobs:
         with:
           mode: check
       - run: echo "verified=${{ steps.verified.outputs.verified }}"
+
+      - id: version
+        uses: ./actions/version-tag
+        with:
+          mode: preview
+      - run: |
+          echo "preview tag ${{ steps.version.outputs.tag }}"
+          [ "${{ steps.version.outputs.created }}" = false ]
+          case "${{ steps.version.outputs.tag }}" in v*-*.*) ;; *) exit 1 ;; esac

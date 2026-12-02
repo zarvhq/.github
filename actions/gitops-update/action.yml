@@ -1,0 +1,113 @@
+name: GitOps update
+description: >
+  Commits image bumps (kustomize edit set image) and files such as SealedSecrets to the
+  GitOps repository in one commit, and pushes it. Several services push there at once, so
+  each attempt re-applies the edits on a fresh copy of the branch instead of rebasing a
+  prepared commit (a rebase can conflict on the very line it edits).
+inputs:
+  ssh-private-key:
+    description: Deploy key with write access to the GitOps repository
+    required: true
+  repository:
+    description: GitOps repository (owner/name)
+    default: zarvhq/zarv-applications
+  branch:
+    description: Branch to push to
+    default: main
+  images:
+    description: >
+      One bump per line: "<kustomization dir> <name>=<image>:<tag>",
+      for example "apps/prod/my-service my-service=us-central1-docker.pkg.dev/p/apps/my-service:v1.2.3"
+    default: ""
+  files:
+    description: One copy per line, "<source path> <destination path in the GitOps repository>"
+    default: ""
+  message:
+    description: Commit message
+    required: true
+  attempts:
+    description: Push attempts before failing
+    default: "5"
+outputs:
+  commit:
+    description: The pushed commit (empty when there was nothing to change)
+    value: ${{ steps.push.outputs.commit }}
+runs:
+  using: composite
+  steps:
+    - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+      with:
+        ssh-private-key: ${{ inputs.ssh-private-key }}
+
+    - name: Install kustomize when the runner has none
+      if: inputs.images != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        command -v kustomize >/dev/null && { kustomize version; exit 0; }
+        v=5.4.3
+        case "$(uname -m)" in
+          aarch64|arm64) arch=arm64; sum=1b515578b0af12c15d9856720066ce2fe66756d63785b2cbccaf2885beb2381c ;;
+          x86_64|amd64) arch=amd64; sum=3669470b454d865c8184d6bce78df05e977c9aea31c30df3c669317d43bcc7a7 ;;
+          *) echo "::error::unsupported architecture $(uname -m)"; exit 1 ;;
+        esac
+        tmp=$(mktemp -d)
+        curl -fsSLo "$tmp/k.tgz" "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${v}/kustomize_v${v}_linux_${arch}.tar.gz"
+        echo "$sum  $tmp/k.tgz" | sha256sum -c - >/dev/null
+        tar -xzf "$tmp/k.tgz" -C "$tmp" kustomize
+        sudo install -m 0755 "$tmp/kustomize" /usr/local/bin/
+        rm -rf "$tmp"
+        kustomize version
+
+    - id: push
+      shell: bash
+      env:
+        REPOSITORY: ${{ inputs.repository }}
+        BRANCH: ${{ inputs.branch }}
+        IMAGES: ${{ inputs.images }}
+        FILES: ${{ inputs.files }}
+        MESSAGE: ${{ inputs.message }}
+        ATTEMPTS: ${{ inputs.attempts }}
+      run: |
+        set -euo pipefail
+        src_root=$PWD
+        dir=$(mktemp -d)
+        git clone --quiet --depth 1 --branch "$BRANCH" "git@github.com:${REPOSITORY}.git" "$dir"
+        cd "$dir"
+        git config user.name "github-actions"
+        git config user.email "github-actions@users.noreply.github.com"
+        apply() {
+          while read -r src dst; do
+            [ -z "${src:-}" ] && continue
+            case "$src" in /*) ;; *) src="$src_root/$src" ;; esac
+            mkdir -p "$(dirname "$dst")"
+            cp "$src" "$dst"
+          done <<< "$FILES"
+          while read -r kdir spec; do
+            [ -z "${kdir:-}" ] && continue
+            [ -d "$kdir" ] || { echo "::error::$kdir does not exist in $REPOSITORY"; return 1; }
+            ( cd "$kdir" && kustomize edit set image "$spec" )
+          done <<< "$IMAGES"
+        }
+        for attempt in $(seq 1 "$ATTEMPTS"); do
+          git fetch --quiet --depth 1 origin "$BRANCH"
+          git reset --quiet --hard "origin/$BRANCH"
+          apply
+          git add -A
+          if git diff --cached --quiet; then
+            echo "nothing to change"
+            echo "commit=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git commit --quiet -m "$MESSAGE"
+          if git push --quiet origin "HEAD:$BRANCH"; then
+            echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "pushed $(git rev-parse --short HEAD) to $REPOSITORY@$BRANCH"
+            exit 0
+          fi
+          delay=$(( attempt * 2 + RANDOM % 5 ))
+          echo "push rejected (attempt $attempt/$ATTEMPTS): $BRANCH moved; retrying in ${delay}s"
+          sleep "$delay"
+        done
+        echo "::error::could not push to $REPOSITORY after $ATTEMPTS attempts"
+        exit 1
