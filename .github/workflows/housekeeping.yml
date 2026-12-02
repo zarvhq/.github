@@ -1,0 +1,173 @@
+name: Housekeeping
+
+# Reusable weekly cleanup for any zarvhq repository, in one job:
+# - dev pre-release tags (branch-suffixed, e.g. v1.4.0-feature-x.0) beyond the newest N,
+#   with their GitHub Releases; clean release tags (vX.Y.Z) are never touched;
+# - Actions caches of closed pull requests and deleted branches (main's caches stay);
+# - optionally, GitHub deployments older than N days (keeping the newest per environment);
+# - optionally, Cloudflare Pages deployments (the API refuses to delete the live one).
+# Workflow run history is kept on purpose: it is the audit trail of every deploy.
+#
+# Caller (.github/workflows/housekeeping.yml in the repo):
+#   on:
+#     schedule: [{ cron: "0 4 * * 1" }]
+#     workflow_dispatch:
+#   permissions: { actions: write, contents: write, deployments: write }
+#   jobs:
+#     housekeeping:
+#       uses: zarvhq/.github/.github/workflows/housekeeping.yml@v1
+#       secrets: inherit
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Runner label
+        type: string
+        default: ubuntu-latest-arm64
+      dev-tag-pattern:
+        description: Glob of the dev pre-release tags to prune ('' disables)
+        type: string
+        default: "v*-*"
+      keep-dev-tags:
+        description: How many of the newest dev tags to keep
+        type: number
+        default: 20
+      prune-caches:
+        description: Delete caches of closed pull requests and deleted branches
+        type: boolean
+        default: true
+      deployment-max-age-days:
+        description: Delete GitHub deployments older than this (0 disables)
+        type: number
+        default: 0
+      keep-deployments-per-environment:
+        description: Newest GitHub deployments always kept per environment
+        type: number
+        default: 3
+      cloudflare-pages-projects:
+        description: JSON array of Cloudflare Pages projects to prune ('[]' disables)
+        type: string
+        default: "[]"
+      dry-run:
+        description: Print what would be deleted, delete nothing
+        type: boolean
+        default: false
+    secrets:
+      CF_API_TOKEN:
+        required: false
+      CF_ACCOUNT_ID:
+        required: false
+
+jobs:
+  housekeeping:
+    name: Housekeeping
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DRY_RUN: ${{ inputs.dry-run }}
+    steps:
+      - name: Prune dev pre-release tags
+        if: inputs.dev-tag-pattern != ''
+        env:
+          PATTERN: ${{ inputs.dev-tag-pattern }}
+          KEEP: ${{ inputs.keep-dev-tags }}
+        run: |
+          set -uo pipefail
+          # Newest first by commit date; deleting a remote ref needs no local objects.
+          # shellcheck disable=SC2016,SC2053 # the GraphQL query is literal; PATTERN is a glob on purpose
+          mapfile -t all < <(
+            gh api graphql --paginate -F owner="${GH_REPO%/*}" -F name="${GH_REPO#*/}" -f query='
+              query($owner: String!, $name: String!, $endCursor: String) {
+                repository(owner: $owner, name: $name) {
+                  refs(refPrefix: "refs/tags/", first: 100, after: $endCursor,
+                       orderBy: {field: TAG_COMMIT_DATE, direction: DESC}) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { name }
+                  }
+                }
+              }' --jq '.data.repository.refs.nodes[].name' \
+            | while IFS= read -r t; do [[ "$t" == $PATTERN ]] && printf '%s\n' "$t"; done
+          )
+          git init -q repo && cd repo
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git"
+          if [ "${#all[@]}" -le "$KEEP" ]; then echo "${#all[@]} dev tags (<= $KEEP), nothing to prune"; exit 0; fi
+          stale=("${all[@]:$KEEP}")
+          echo "pruning ${#stale[@]} dev tags, keeping the newest $KEEP"
+          [ "$DRY_RUN" = true ] && { printf '  would delete %s\n' "${stale[@]}"; exit 0; }
+          declare -A has_release=()
+          while IFS= read -r t; do has_release["$t"]=1; done < <(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          for t in "${stale[@]}"; do
+            if [ -n "${has_release[$t]:-}" ]; then gh release delete "$t" --yes >/dev/null && echo "deleted release $t"; fi
+          done
+          # Batched pushes: one push per tag would hit the timeout and rate limits.
+          batch=()
+          flush() { [ "${#batch[@]}" -eq 0 ] && return 0; git push -q origin "${batch[@]}" && echo "deleted ${#batch[@]} tags" || echo "::warning::a batch of tag deletions failed"; batch=(); }
+          for t in "${stale[@]}"; do batch+=(":refs/tags/$t"); [ "${#batch[@]}" -ge 100 ] && flush; done
+          flush
+
+      - name: Prune caches of closed pull requests and deleted branches
+        if: inputs.prune-caches
+        run: |
+          set -euo pipefail
+          branches=$(gh api "repos/$GH_REPO/branches" --paginate --jq '.[].name' | sort -u)
+          open_prs=$(gh api "repos/$GH_REPO/pulls?state=open&per_page=100" --paginate --jq '.[].number' | sort -u)
+          n=0
+          while IFS=$'\t' read -r id ref; do
+            [ -z "$id" ] && continue
+            case "$ref" in
+              refs/pull/*) pr=$(printf '%s' "$ref" | cut -d/ -f3); printf '%s\n' "$open_prs" | grep -qxF "$pr" && continue ;;
+              refs/heads/*) printf '%s\n' "$branches" | grep -qxF "${ref#refs/heads/}" && continue ;;
+              *) continue ;;
+            esac
+            n=$((n + 1))
+            if [ "$DRY_RUN" = true ]; then echo "would delete cache $id ($ref)"; else gh api -X DELETE "repos/$GH_REPO/actions/caches/$id" >/dev/null || true; fi
+          done < <(gh api "repos/$GH_REPO/actions/caches?per_page=100" --paginate --jq '.actions_caches[] | [.id, .ref] | @tsv')
+          echo "$n stale caches"
+
+      - name: Prune GitHub deployments
+        if: inputs.deployment-max-age-days > 0
+        env:
+          MAX_AGE: ${{ inputs.deployment-max-age-days }}
+          KEEP: ${{ inputs.keep-deployments-per-environment }}
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d "-${MAX_AGE} days" +%Y-%m-%dT%H:%M:%SZ)
+          gh api "repos/$GH_REPO/deployments?per_page=100" --paginate \
+            --jq '.[] | [.id, .environment, .created_at] | @tsv' \
+          | sort -t$'\t' -k2,2 -k3,3r \
+          | awk -F'\t' -v keep="$KEEP" -v cutoff="$cutoff" '{ n[$2]++; if (n[$2] > keep && $3 < cutoff) print $1 }' \
+          | while read -r id; do
+              if [ "$DRY_RUN" = true ]; then echo "would delete deployment $id"; continue; fi
+              # A deployment must be inactive before it can be deleted.
+              gh api -X POST "repos/$GH_REPO/deployments/$id/statuses" -f state=inactive >/dev/null 2>&1 || true
+              gh api -X DELETE "repos/$GH_REPO/deployments/$id" >/dev/null && echo "deleted deployment $id" || true
+            done
+
+      - name: Prune Cloudflare Pages deployments
+        if: inputs.cloudflare-pages-projects != '[]'
+        env:
+          PROJECTS: ${{ inputs.cloudflare-pages-projects }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          set -uo pipefail
+          [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || { echo "::error::CF_API_TOKEN and CF_ACCOUNT_ID are required"; exit 1; }
+          auth="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          for project in $(printf '%s' "$PROJECTS" | jq -r '.[]'); do
+            base="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$project/deployments"
+            while :; do
+              ids=$(curl -fsS -H "$auth" "$base?per_page=100" | jq -r '.result[].id') || break
+              [ -z "$ids" ] && break
+              if [ "$DRY_RUN" = true ]; then echo "$project: would prune $(printf '%s\n' "$ids" | wc -l) deployments"; break; fi
+              progressed=0
+              for id in $ids; do
+                code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$base/$id?force=true")
+                [ "$code" = 200 ] && progressed=1
+              done
+              [ "$progressed" -eq 0 ] && break
+            done
+            echo "$project: done"
+          done

@@ -1,0 +1,70 @@
+name: Verified tree
+description: >
+  Lets a push to the default branch skip the checks a pull request already ran on the
+  same code. mode=mark (on pull_request, after every check passed) records the tree of
+  the PR merge commit as a commit status on the PR head. mode=check (on push) reports
+  verified=true when the pushed commit's tree equals a tree recorded on one of its PRs.
+  Works with rebase and squash merges of an up-to-date branch: the tree is the same.
+  Permissions: mark needs statuses: write; check needs contents: read, pull-requests: read
+  and statuses: read.
+inputs:
+  mode:
+    description: check or mark
+    required: true
+  token:
+    description: Token for the GitHub API
+    default: ${{ github.token }}
+  context:
+    description: Commit status context used to record the tree
+    default: ci/verified-tree
+outputs:
+  verified:
+    description: "'true' when mode=check found a verified tree"
+    value: ${{ steps.check.outputs.verified }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      if: inputs.mode == 'check'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        SHA: ${{ github.sha }}
+        EVENT: ${{ github.event_name }}
+        CONTEXT: ${{ inputs.context }}
+      run: |
+        verified=false
+        if [ "$EVENT" = push ]; then
+          tree=$(gh api "repos/$REPO/git/commits/$SHA" --jq .tree.sha || true)
+          heads=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '.[].head.sha' || true)
+          for head in $heads; do
+            recorded=$(gh api "repos/$REPO/commits/$head/statuses?per_page=100" \
+              --jq ".[] | select(.context == \"$CONTEXT\" and .state == \"success\") | .description" || true)
+            if [ -n "$tree" ] && printf '%s\n' "$recorded" | grep -qxF "$tree"; then
+              verified=true
+              echo "tree $tree was verified on the PR at $head"
+            fi
+          done
+        fi
+        echo "verified=$verified" | tee -a "$GITHUB_OUTPUT"
+
+    - if: inputs.mode == 'mark'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        MERGE_SHA: ${{ github.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        CONTEXT: ${{ inputs.context }}
+      run: |
+        if [ -z "$HEAD_SHA" ]; then echo "::warning::mode=mark only works on pull_request events"; exit 0; fi
+        tree=$(gh api "repos/$REPO/git/commits/$MERGE_SHA" --jq .tree.sha)
+        gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" \
+          -f state=success -f context="$CONTEXT" -f description="$tree" >/dev/null \
+          && echo "recorded tree $tree on $HEAD_SHA" \
+          || echo "::warning::could not record the verified tree; the push to main will run the checks again"
+
+    - if: inputs.mode != 'check' && inputs.mode != 'mark'
+      shell: bash
+      run: echo "::error::mode must be check or mark" && exit 1

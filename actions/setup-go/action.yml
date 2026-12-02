@@ -1,0 +1,83 @@
+name: Set up Go with a main-only cache
+description: >
+  Installs Go and restores the module and build caches. Only a push to the default
+  branch saves the cache; pull requests and other branches restore it read-only, so
+  they never evict the caches main depends on (GitHub keeps 10 GB per repository).
+inputs:
+  go-version-file:
+    description: File that pins the Go version (ignored when go-version is set)
+    default: go.mod
+  go-version:
+    description: Go version to install instead of reading go-version-file
+    default: ""
+  working-directory:
+    description: Directory that holds go.mod and go.sum
+    default: .
+  cache-key:
+    description: Extra key part, for jobs whose build cache really differs (build tags, GOARCH)
+    default: default
+  save-cache:
+    description: "auto (push to the default branch only), true or false"
+    default: auto
+outputs:
+  go-version:
+    description: The installed Go version
+    value: ${{ steps.go.outputs.go-version }}
+  cache-hit:
+    description: Whether the exact key was restored
+    value: ${{ steps.save.outputs.cache-hit || steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - id: go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ inputs.go-version }}
+        go-version-file: ${{ inputs.go-version == '' && format('{0}/{1}', inputs.working-directory, inputs.go-version-file) || '' }}
+        cache: false
+
+    - id: key
+      shell: bash
+      env:
+        SAVE: ${{ inputs.save-cache }}
+        EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        PREFIX: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ inputs.cache-key }}
+        SUM: ${{ hashFiles(format('{0}/**/go.sum', inputs.working-directory)) }}
+      run: |
+        set -euo pipefail
+        case "$SAVE" in
+          true) save=true ;;
+          false) save=false ;;
+          *) [ "$EVENT" = push ] && [ "$REF" = "refs/heads/${DEFAULT_BRANCH:-main}" ] && save=true || save=false ;;
+        esac
+        # The ISO week rotates the build cache: at most one new entry per go.sum per week.
+        {
+          echo "save=$save"
+          echo "key=$PREFIX-$SUM-$(date -u +%G-%V)"
+          echo "restore-keys<<EOF"
+          echo "$PREFIX-$SUM-"
+          echo "$PREFIX-"
+          echo "EOF"
+          echo "paths<<EOF"
+          go env GOMODCACHE
+          go env GOCACHE
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - id: save
+      if: steps.key.outputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.paths }}
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.restore-keys }}
+
+    - id: restore
+      if: steps.key.outputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.paths }}
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.restore-keys }}

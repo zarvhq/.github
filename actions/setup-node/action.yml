@@ -1,0 +1,117 @@
+name: Set up Node with a main-only cache
+description: >
+  Installs Node (and pnpm when the project uses it), restores the package manager's
+  store and installs dependencies. Only a push to the default branch saves the cache;
+  pull requests and other branches restore it read-only. The package manager is
+  detected from the lockfile: pnpm-lock.yaml, package-lock.json or yarn.lock.
+inputs:
+  node-version:
+    description: Node version (ignored when node-version-file is set)
+    default: lts/*
+  node-version-file:
+    description: File that pins the Node version, such as .nvmrc or package.json
+    default: ""
+  working-directory:
+    description: Directory that holds package.json and the lockfile
+    default: .
+  install:
+    description: Install dependencies after restoring the cache
+    default: "true"
+  install-args:
+    description: Extra arguments for the install command (for example --ignore-scripts)
+    default: ""
+  save-cache:
+    description: "auto (push to the default branch only), true or false"
+    default: auto
+outputs:
+  package-manager:
+    description: pnpm, npm or yarn
+    value: ${{ steps.detect.outputs.pm }}
+  cache-hit:
+    description: Whether the exact key was restored
+    value: ${{ steps.save.outputs.cache-hit || steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - id: detect
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        if [ -f pnpm-lock.yaml ]; then pm=pnpm; lock=pnpm-lock.yaml
+        elif [ -f package-lock.json ]; then pm=npm; lock=package-lock.json
+        elif [ -f yarn.lock ]; then pm=yarn; lock=yarn.lock
+        else echo "::error::no pnpm-lock.yaml, package-lock.json or yarn.lock in ${PWD}"; exit 1; fi
+        echo "pm=$pm" >> "$GITHUB_OUTPUT"
+        echo "lock=$lock" >> "$GITHUB_OUTPUT"
+
+    - if: steps.detect.outputs.pm == 'pnpm'
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      with:
+        package_json_file: ${{ inputs.working-directory }}/package.json
+
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ inputs.node-version-file == '' && inputs.node-version || '' }}
+        node-version-file: ${{ inputs.node-version-file }}
+
+    - id: key
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PM: ${{ steps.detect.outputs.pm }}
+        SAVE: ${{ inputs.save-cache }}
+        EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        LOCK_HASH: ${{ hashFiles(format('{0}/{1}', inputs.working-directory, steps.detect.outputs.lock)) }}
+      run: |
+        set -euo pipefail
+        case "$SAVE" in
+          true) save=true ;;
+          false) save=false ;;
+          *) [ "$EVENT" = push ] && [ "$REF" = "refs/heads/${DEFAULT_BRANCH:-main}" ] && save=true || save=false ;;
+        esac
+        case "$PM" in
+          pnpm) store=$(pnpm store path --silent) ;;
+          npm) store=$(npm config get cache) ;;
+          yarn) corepack enable >/dev/null 2>&1 || true; store=$(yarn config get cacheFolder 2>/dev/null || yarn cache dir) ;;
+        esac
+        prefix="node-${RUNNER_OS}-${RUNNER_ARCH}-$(node -p 'process.versions.node.split(".")[0]')-$PM"
+        {
+          echo "save=$save"
+          echo "path=$store"
+          echo "key=$prefix-$LOCK_HASH"
+          echo "restore-keys=$prefix-"
+        } >> "$GITHUB_OUTPUT"
+
+    - id: save
+      if: steps.key.outputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.path }}
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.restore-keys }}
+
+    - id: restore
+      if: steps.key.outputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.path }}
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.restore-keys }}
+
+    - if: inputs.install == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PM: ${{ steps.detect.outputs.pm }}
+        ARGS: ${{ inputs.install-args }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC2086 # ARGS is a word list on purpose
+        case "$PM" in
+          pnpm) pnpm install --frozen-lockfile --prefer-offline $ARGS ;;
+          npm) npm ci --prefer-offline --no-audit --no-fund $ARGS ;;
+          yarn) yarn install --immutable $ARGS ;;
+        esac
