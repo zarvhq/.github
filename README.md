@@ -61,6 +61,7 @@ latest compatible release.
 - uses: zarvhq/.github/actions/setup-node@v1
   with:
     node-version-file: .nvmrc   # or node-version: 26
+    # pnpm-version: "10"        # only without a packageManager field
 - run: pnpm test
 ```
 
