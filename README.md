@@ -1,1 +1,162 @@
-# .github
+# zarvhq/.github
+
+Organization defaults and the shared CI components every zarvhq repository uses.
+This repository is public: components take everything environment-specific (registry
+paths, Argo CD apps, secrets) as inputs, and nothing here may hold a secret or an
+internal hostname.
+
+Pin a major version: `@v1`. Each release is tagged `vX.Y.Z`, and `v1` moves to the
+latest compatible release.
+
+## Rules every workflow follows
+
+- **ARM first.** `runs-on: ubuntu-latest-arm64` (production is arm64 and ARM minutes cost
+  less). x86 only with a stated reason in a comment: an amd64-only image (MSSQL), the
+  Android SDK, or an artifact that ships for amd64.
+- **Caches are written by the default branch only.** Pull requests and other branches
+  restore main's cache read-only. GitHub keeps 10 GB of cache per repository and evicts
+  the oldest entries first, so caches from branches push main's out.
+- **Docker layer cache lives in the registry**, never `type=gha`.
+- **Every job has `timeout-minutes`.**
+- **No job that only runs for seconds** (notify, seal, tag): fold it into its neighbor.
+  Every job is billed as at least one minute.
+- **Pull request and branch workflows cancel superseded runs; deploys to main never do:**
+  ```yaml
+  concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  ```
+- **A push to main does not rerun checks a pull request already passed on the same
+  tree** (`verified-tree`).
+
+## Components
+
+| Component | Use |
+|---|---|
+| [`actions/setup-go`](actions/setup-go/action.yml) | Go plus module and build cache, saved from main only |
+| [`actions/setup-node`](actions/setup-node/action.yml) | Node (and pnpm), store cache saved from main only, dependency install |
+| [`actions/docker-build`](actions/docker-build/action.yml) | Native Buildx build and push with the layer cache in the registry |
+| [`actions/seal`](actions/seal/action.yml) | Seals a Secret from `.github/sealed-secrets.yaml` (or installs kubeseal and yq only) |
+| [`actions/argocd-rollout`](actions/argocd-rollout/action.yml) | Argo CD sync and health wait through Cloudflare Access |
+| [`actions/verified-tree`](actions/verified-tree/action.yml) | Lets main skip checks its pull request already passed |
+| [`housekeeping.yml`](.github/workflows/housekeeping.yml) | Weekly prune of dev tags, stale caches and old deployments |
+
+### setup-go
+
+```yaml
+- uses: zarvhq/.github/actions/setup-go@v1
+  # with:
+  #   working-directory: services/api
+  #   cache-key: opencv     # only when the build cache really differs (tags, GOARCH)
+- run: go test ./...
+```
+
+### setup-node
+
+```yaml
+- uses: zarvhq/.github/actions/setup-node@v1
+  with:
+    node-version-file: .nvmrc   # or node-version: 26
+- run: pnpm test
+```
+
+### docker-build
+
+```yaml
+- uses: google-github-actions/auth@v3
+  with: { workload_identity_provider: ..., service_account: ... }
+- run: gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+- uses: zarvhq/.github/actions/docker-build@v1
+  with:
+    image: us-central1-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/apps/my-service
+    tags: |
+      ${{ steps.version.outputs.tag }}
+      latest
+```
+
+The cache is stored at `<image>:buildcache-<arch>`; add an Artifact Registry cleanup
+policy that keeps tags matching `buildcache-*`.
+
+### seal and argocd-rollout
+
+```yaml
+deploy:
+  runs-on: ubuntu-latest-arm64
+  environment: prod
+  timeout-minutes: 15
+  steps:
+    - uses: actions/checkout@v7
+    - uses: zarvhq/.github/actions/seal@v1
+      with:
+        kubeseal-cert: ${{ secrets.KUBESEAL_CERT_PROD }}
+        secrets-json: ${{ toJSON(secrets) }}
+    # ... commit sealed-secret.yaml and the image tag to zarv-applications ...
+    - uses: zarvhq/.github/actions/argocd-rollout@v1
+      with:
+        app: my-service
+        server: ${{ secrets.ARGOCD_SERVER }}
+        auth-token: ${{ secrets.ARGOCD_AUTH_TOKEN }}
+        cf-client-id: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+        cf-client-secret: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+```
+
+### verified-tree
+
+```yaml
+# Pull request: record the tree once every check passed.
+mark-verified:
+  if: github.event_name == 'pull_request'
+  needs: [lint, test]
+  runs-on: ubuntu-latest-arm64
+  timeout-minutes: 2
+  permissions: { statuses: write }
+  steps:
+    - uses: zarvhq/.github/actions/verified-tree@v1
+      with: { mode: mark }
+
+# Push to main: skip lint/test when the same tree was verified.
+precheck:
+  if: github.event_name == 'push'
+  runs-on: ubuntu-latest-arm64
+  timeout-minutes: 2
+  permissions: { contents: read, pull-requests: read, statuses: read }
+  outputs:
+    verified: ${{ steps.check.outputs.verified }}
+  steps:
+    - id: check
+      uses: zarvhq/.github/actions/verified-tree@v1
+      with: { mode: check }
+```
+
+Jobs that `needs` a skipped check must say so in their condition, for example
+`if: ${{ !cancelled() && (needs.precheck.outputs.verified == 'true' || needs.test.result == 'success') }}`.
+
+### housekeeping
+
+```yaml
+# .github/workflows/housekeeping.yml in the repository
+name: Housekeeping
+on:
+  schedule: [{ cron: "0 4 * * 1" }]
+  workflow_dispatch:
+permissions:
+  actions: write
+  contents: write
+  deployments: write
+jobs:
+  housekeeping:
+    uses: zarvhq/.github/.github/workflows/housekeeping.yml@v1
+    # with:
+    #   keep-dev-tags: 20
+    #   deployment-max-age-days: 14
+    #   cloudflare-pages-projects: '["my-app-staging"]'
+    secrets: inherit
+```
+
+Workflow run history is never deleted: it is the audit trail of every deploy. Log
+retention is an organization setting.
+
+## Developing
+
+Run `actionlint` before pushing. CI runs it plus smoke tests of the actions on x86 and
+ARM runners (`tests/fixtures`).

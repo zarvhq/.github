@@ -1,0 +1,77 @@
+name: Argo CD rollout
+description: >
+  Installs the Argo CD CLI for the runner's architecture, syncs an application and waits
+  until the listed resources are healthy. Talks to the server through Cloudflare Access
+  (gRPC-web). Resources without health (ConfigMap, NetworkPolicy, a brand-new HPA) should
+  not be listed in wait-resources.
+inputs:
+  app:
+    description: Argo CD application name
+    required: true
+  server:
+    description: Argo CD server host
+    required: true
+  auth-token:
+    description: Argo CD auth token
+    required: true
+  cf-client-id:
+    description: Cloudflare Access client id
+    required: true
+  cf-client-secret:
+    description: Cloudflare Access client secret
+    required: true
+  wait-resources:
+    description: >
+      Resources to wait for, one GROUP:KIND:NAME per line; "{app}" expands to the app name.
+      Empty waits for the whole application's health.
+    default: |
+      apps:Deployment:{app}
+      bitnami.com:SealedSecret:{app}-secrets
+  timeout:
+    description: Seconds for the sync and for the wait
+    default: "180"
+  argocd-version:
+    description: Argo CD CLI version
+    default: v2.14.0
+runs:
+  using: composite
+  steps:
+    - id: opts
+      shell: bash
+      env:
+        APP: ${{ inputs.app }}
+        RESOURCES: ${{ inputs.wait-resources }}
+      run: |
+        set -euo pipefail
+        res=""
+        while IFS= read -r r; do
+          r=$(printf '%s' "$r" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+          [ -n "$r" ] && res="$res --resource ${r//\{app\}/$APP}"
+        done <<< "$RESOURCES"
+        echo "resources=$res" >> "$GITHUB_OUTPUT"
+
+    - uses: clowdhaus/argo-cd-action@946f488cf2607049c2e6ca86902ac50783927ec1 # v4.2.0
+      with:
+        version: ${{ inputs.argocd-version }}
+        command: app sync ${{ inputs.app }}
+        options: >-
+          --server ${{ inputs.server }}
+          --auth-token ${{ inputs.auth-token }}
+          --timeout ${{ inputs.timeout }}
+          --header "CF-Access-Client-Id: ${{ inputs.cf-client-id }}"
+          --header "CF-Access-Client-Secret: ${{ inputs.cf-client-secret }}"
+          --grpc-web
+
+    - uses: clowdhaus/argo-cd-action@946f488cf2607049c2e6ca86902ac50783927ec1 # v4.2.0
+      with:
+        version: ${{ inputs.argocd-version }}
+        command: app wait ${{ inputs.app }}
+        options: >-
+          --server ${{ inputs.server }}
+          --auth-token ${{ inputs.auth-token }}
+          --health
+          ${{ steps.opts.outputs.resources }}
+          --timeout ${{ inputs.timeout }}
+          --header "CF-Access-Client-Id: ${{ inputs.cf-client-id }}"
+          --header "CF-Access-Client-Secret: ${{ inputs.cf-client-secret }}"
+          --grpc-web

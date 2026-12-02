@@ -1,0 +1,102 @@
+name: Build and push an image with a registry cache
+description: >
+  Builds with Buildx for the runner's own architecture (no QEMU) and keeps the layer
+  cache in the image registry (tag <image>:buildcache-<arch>) instead of the GitHub
+  Actions cache, which is capped at 10 GB per repository. Only a push to the default
+  branch writes the cache; every build reads it. Log in to the registry before this step.
+inputs:
+  image:
+    description: Image name without tag, for example us-central1-docker.pkg.dev/<project>/<repo>/<name>
+    required: true
+  tags:
+    description: Tags to push, one per line (without the image name)
+    required: true
+  context:
+    description: Build context
+    default: .
+  file:
+    description: Dockerfile path (default <context>/Dockerfile)
+    default: ""
+  target:
+    description: Build stage to target
+    default: ""
+  build-args:
+    description: Build arguments, one KEY=value per line
+    default: ""
+  secrets:
+    description: Build secrets, one id=value per line
+    default: ""
+  labels:
+    description: Image labels, one key=value per line
+    default: ""
+  platforms:
+    description: Target platforms; empty builds the runner's own architecture natively
+    default: ""
+  push:
+    description: Push the image
+    default: "true"
+  cache:
+    description: "registry (default) or none"
+    default: registry
+  save-cache:
+    description: "auto (push to the default branch only), true or false"
+    default: auto
+outputs:
+  digest:
+    description: Image digest
+    value: ${{ steps.build.outputs.digest }}
+  image-ref:
+    description: <image>@<digest>
+    value: ${{ inputs.image }}@${{ steps.build.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - id: cfg
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAGS: ${{ inputs.tags }}
+        CACHE: ${{ inputs.cache }}
+        SAVE: ${{ inputs.save-cache }}
+        EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        set -euo pipefail
+        case "$(uname -m)" in aarch64|arm64) arch=arm64 ;; x86_64|amd64) arch=amd64 ;; *) arch=$(uname -m) ;; esac
+        case "$SAVE" in
+          true) save=true ;;
+          false) save=false ;;
+          *) [ "$EVENT" = push ] && [ "$REF" = "refs/heads/${DEFAULT_BRANCH:-main}" ] && save=true || save=false ;;
+        esac
+        {
+          echo "tags<<EOF"
+          printf '%s\n' "$TAGS" | sed '/^[[:space:]]*$/d; s/^[[:space:]]*//' | sed "s|^|$IMAGE:|"
+          echo "EOF"
+          if [ "$CACHE" = registry ]; then
+            echo "cache-from=type=registry,ref=$IMAGE:buildcache-$arch"
+            # image-manifest + OCI media types: the cache format Artifact Registry accepts.
+            [ "$save" = true ] && echo "cache-to=type=registry,ref=$IMAGE:buildcache-$arch,mode=max,image-manifest=true,oci-mediatypes=true" || echo "cache-to="
+          else
+            echo "cache-from="
+            echo "cache-to="
+          fi
+        } >> "$GITHUB_OUTPUT"
+
+    - id: build
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.file }}
+        target: ${{ inputs.target }}
+        build-args: ${{ inputs.build-args }}
+        secrets: ${{ inputs.secrets }}
+        labels: ${{ inputs.labels }}
+        platforms: ${{ inputs.platforms }}
+        push: ${{ inputs.push }}
+        tags: ${{ steps.cfg.outputs.tags }}
+        cache-from: ${{ steps.cfg.outputs.cache-from }}
+        cache-to: ${{ steps.cfg.outputs.cache-to }}
+        provenance: false
