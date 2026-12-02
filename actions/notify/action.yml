@@ -1,0 +1,54 @@
+name: Notify Slack
+description: >
+  Posts the pipeline result to Slack as the last step of a job (if: always()), so no
+  separate notification job is billed. A cancelled run (superseded by a newer push) is
+  reported as a warning, never as a failure. Commit metadata reaches the message only
+  through environment variables.
+inputs:
+  webhook:
+    description: Slack incoming webhook URL
+    required: true
+  status:
+    description: success, failure or cancelled; usually job.status
+    required: true
+  title:
+    description: Message title, usually the service name
+    default: ${{ github.event.repository.name }}
+  channel:
+    description: Slack channel
+    default: github-notifications
+  details:
+    description: Extra lines appended to the message (for example the deployed version)
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: fmt
+      shell: bash
+      env:
+        STATUS: ${{ inputs.status }}
+      run: |
+        case "$STATUS" in
+          success) echo "type=success" >> "$GITHUB_OUTPUT"; echo "color=good" >> "$GITHUB_OUTPUT" ;;
+          cancelled) echo "type=warning" >> "$GITHUB_OUTPUT"; echo "color=warning" >> "$GITHUB_OUTPUT" ;;
+          *) echo "type=error" >> "$GITHUB_OUTPUT"; echo "color=danger" >> "$GITHUB_OUTPUT" ;;
+        esac
+
+    - uses: rtCamp/action-slack-notify@06cc13f74fa8d4d2296c09455d91e9453e4025f4 # v2.4.1
+      env:
+        SLACK_WEBHOOK: ${{ inputs.webhook }}
+        SLACK_CHANNEL: ${{ inputs.channel }}
+        SLACK_MESSAGE_TYPE: ${{ steps.fmt.outputs.type }}
+        SLACK_COLOR: ${{ steps.fmt.outputs.color }}
+        SLACK_TITLE: GitHub Actions - ${{ inputs.title }}
+        SLACK_FOOTER: GitHub Actions
+        SLACK_USERNAME: github
+        SLACK_ICON: https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png
+        SLACK_MESSAGE: |
+          Status: ${{ inputs.status }}
+          Repository: <${{ github.server_url }}/${{ github.repository }}|${{ github.event.repository.name }}>
+          Commit: <${{ github.event.head_commit.url || format('{0}/{1}/commit/{2}', github.server_url, github.repository, github.sha) }}|${{ github.event.head_commit.message || github.sha }}>
+          Author: ${{ github.event.head_commit.author.name || github.actor }}
+          Branch: `${{ github.ref_name }}`
+          Run: <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|logs>
+          ${{ inputs.details }}

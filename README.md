@@ -39,7 +39,11 @@ latest compatible release.
 | [`actions/seal`](actions/seal/action.yml) | Seals a Secret from `.github/sealed-secrets.yaml` (or installs kubeseal and yq only) |
 | [`actions/argocd-rollout`](actions/argocd-rollout/action.yml) | Argo CD sync and health wait through Cloudflare Access |
 | [`actions/verified-tree`](actions/verified-tree/action.yml) | Lets main skip checks its pull request already passed |
+| [`actions/gitops-update`](actions/gitops-update/action.yml) | One commit of image bumps and SealedSecrets to the GitOps repository, retried on races |
+| [`actions/version-tag`](actions/version-tag/action.yml) | SemVer tag and GitHub Release on main (rerun-safe); dev image versions on branches without git tags |
+| [`actions/notify`](actions/notify/action.yml) | Slack result as the last step of a job, not a separate job |
 | [`housekeeping.yml`](.github/workflows/housekeeping.yml) | Weekly prune of dev tags, stale caches and old deployments |
+| [`dependabot-auto-merge.yml`](.github/workflows/dependabot-auto-merge.yml) | Merges Dependabot updates by policy once the other checks pass |
 
 ### setup-go
 
@@ -98,6 +102,60 @@ deploy:
         auth-token: ${{ secrets.ARGOCD_AUTH_TOKEN }}
         cf-client-id: ${{ secrets.CF_ACCESS_CLIENT_ID }}
         cf-client-secret: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+```
+
+### version-tag, gitops-update and notify (a GKE service deploy)
+
+```yaml
+deploy:
+  runs-on: ubuntu-latest-arm64
+  environment: prod
+  timeout-minutes: 20
+  permissions: { contents: write }
+  steps:
+    - uses: actions/checkout@v7
+    - id: version
+      uses: zarvhq/.github/actions/version-tag@v1   # mode: preview on branches
+    # ... build/alias the image with steps.version.outputs.tag, seal ...
+    - uses: zarvhq/.github/actions/gitops-update@v1
+      with:
+        ssh-private-key: ${{ secrets.SERVICE_ACCOUNT_SSH }}
+        images: |
+          apps/prod/my-service my-service=${{ env.PROD_IMAGE }}:${{ steps.version.outputs.tag }}
+        files: |
+          sealed-secret.yaml apps/prod/my-service/sealed-secret.yaml
+        message: my-service deploy ${{ steps.version.outputs.tag }}
+    - uses: zarvhq/.github/actions/argocd-rollout@v1
+      with: { app: my-service, ... }
+    - if: always()
+      uses: zarvhq/.github/actions/notify@v1
+      with:
+        webhook: ${{ secrets.SLACK_WEBHOOK }}
+        status: ${{ job.status }}
+        details: "Version: ${{ steps.version.outputs.tag }}"
+```
+
+Deploy concurrency: one group per environment, never cancelled
+(`group: deploy-prod`, `cancel-in-progress: false`), so two merges or two branches never
+sync the same Argo CD app at once.
+
+### dependabot-auto-merge
+
+```yaml
+# .github/workflows/dependabot-auto-merge.yml in the repository
+name: Dependabot auto-merge
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions: { contents: read, pull-requests: read, checks: read, statuses: read }
+jobs:
+  auto-merge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    uses: zarvhq/.github/.github/workflows/dependabot-auto-merge.yml@v1
+    # with:
+    #   version-updates: false            # security updates only
+    #   hold-dependencies: "next,@sentry/*"
+    secrets: inherit
 ```
 
 ### verified-tree

@@ -1,0 +1,92 @@
+name: Version tag
+description: >
+  Computes the next SemVer from conventional commits. mode=release (push to the default
+  branch) pushes the vX.Y.Z tag and creates a GitHub Release; a rerun of a commit that is
+  already tagged reuses that tag instead of failing. mode=preview (branches) only computes
+  a version for dev images, vX.Y.Z-<branch>.<short sha>, and pushes no git tag: dev tags
+  in the repository crowd out release tags in the tags API. Needs actions/checkout first
+  and, for mode=release, contents: write.
+inputs:
+  mode:
+    description: release or preview
+    default: release
+  default-bump:
+    description: Bump when no commit says otherwise (major, minor, patch)
+    default: minor
+  release:
+    description: Create a GitHub Release for a new tag (mode=release)
+    default: "true"
+  token:
+    description: Token that pushes the tag and creates the release
+    default: ${{ github.token }}
+outputs:
+  tag:
+    description: vX.Y.Z (release) or vX.Y.Z-<branch>.<sha> (preview)
+    value: ${{ steps.out.outputs.tag }}
+  version:
+    description: The tag without the leading v
+    value: ${{ steps.out.outputs.version }}
+  created:
+    description: "'true' when this run pushed a new tag"
+    value: ${{ steps.out.outputs.created }}
+  changelog:
+    description: Conventional-commit changelog since the previous tag
+    value: ${{ steps.bump.outputs.changelog }}
+runs:
+  using: composite
+  steps:
+    - if: inputs.mode != 'release' && inputs.mode != 'preview'
+      shell: bash
+      run: echo "::error::mode must be release or preview" && exit 1
+
+    - id: bump
+      uses: mathieudutour/github-tag-action@af99e60ce8132224b8e6ebab5023449fe256ed46 # v7.0.0
+      with:
+        github_token: ${{ inputs.token }}
+        default_bump: ${{ inputs.default-bump }}
+        dry_run: ${{ inputs.mode == 'preview' }}
+        # Every branch counts as a release branch here: preview never pushes, and the
+        # caller decides which events run mode=release.
+        release_branches: ".*"
+
+    - id: out
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        NEW_TAG: ${{ steps.bump.outputs.new_tag }}
+        REF_NAME: ${{ github.head_ref || github.ref_name }}
+        SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        set -euo pipefail
+        created=false
+        if [ "$MODE" = preview ]; then
+          [ -n "$NEW_TAG" ] || NEW_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo v0.0.0)
+          slug=$(printf '%s' "$REF_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\{1,\}/-/g; s/^-//; s/-$//' | cut -c1-40)
+          tag="${NEW_TAG%%-*}-${slug:-branch}.${SHA:0:7}"
+        else
+          tag="$NEW_TAG"
+          if [ -n "$tag" ]; then
+            created=true
+          else
+            # A rerun of an already tagged commit: the action sees no new commits.
+            git fetch --quiet --force --tags origin
+            tag=$(git tag --points-at "$GITHUB_SHA" --list 'v[0-9]*' --sort=-v:refname | grep -v -- '-' | head -n 1 || true)
+            [ -n "$tag" ] || { echo "::error::no new version and no version tag on $GITHUB_SHA"; exit 1; }
+            echo "reusing $tag already on $GITHUB_SHA"
+          fi
+        fi
+        {
+          echo "tag=$tag"
+          echo "version=${tag#v}"
+          echo "created=$created"
+        } >> "$GITHUB_OUTPUT"
+        echo "version: $tag"
+
+    - if: inputs.mode == 'release' && inputs.release == 'true' && steps.out.outputs.created == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        TAG: ${{ steps.out.outputs.tag }}
+        # Commit messages are untrusted: they reach the CLI only through env.
+        CHANGELOG: ${{ steps.bump.outputs.changelog }}
+      run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --target "$GITHUB_SHA" --notes "$CHANGELOG"

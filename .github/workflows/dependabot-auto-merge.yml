@@ -1,0 +1,187 @@
+name: Dependabot auto-merge
+
+# Reusable: merges Dependabot PRs once every other check on the PR has passed, by this policy:
+#   - security updates (the `security` group in .github/dependabot.yml): any non-major update;
+#   - version updates, when version-updates is true: minor and patch for language packages and
+#     GitHub Actions, patch only for docker / docker-compose (a base-image minor often swaps the
+#     runtime), never terraform (CI runs plan, not apply);
+#   - never a dependency listed in hold-dependencies, whatever the semver level.
+# Grouped PRs carry the highest update type in the group, so a group holding a major is left for a
+# human, as are all other majors. A merge to the default branch deploys, so version-updates is
+# true only in repos whose PR checks build and test the code.
+#
+# The merge uses DEPENDABOT_AUTOMERGE_TOKEN, a Dependabot secret (workflows triggered by Dependabot
+# cannot read Actions secrets): a merge made with GITHUB_TOKEN does not trigger the push-to-main
+# workflows, so nothing would be tagged or deployed. Without the secret the job only warns.
+#
+# Caller (.github/workflows/dependabot-auto-merge.yml):
+#   name: Dependabot auto-merge
+#   on:
+#     pull_request:
+#       types: [opened, synchronize, reopened]
+#   permissions: { contents: read, pull-requests: read, checks: read, statuses: read }
+#   jobs:
+#     auto-merge:
+#       if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+#       uses: zarvhq/.github/.github/workflows/dependabot-auto-merge.yml@v1
+#       # with: { version-updates: false, hold-dependencies: "next,@sentry/*" }
+#       secrets: inherit
+
+on:
+  workflow_call:
+    inputs:
+      version-updates:
+        description: Also merge minor/patch version updates (not only security updates)
+        type: boolean
+        default: true
+      hold-dependencies:
+        description: Comma-separated dependency names or globs that always wait for a human
+        type: string
+        default: ""
+      max-wait-minutes:
+        description: How long to wait for the other checks (at most 60)
+        type: number
+        default: 50
+      check-name:
+        description: Name of the calling check, ignored while waiting for the others
+        type: string
+        default: auto-merge / Dependabot auto-merge
+      runner:
+        description: Runner label
+        type: string
+        default: ubuntu-latest-arm64
+    secrets:
+      DEPENDABOT_AUTOMERGE_TOKEN:
+        required: false
+
+concurrency:
+  # A new push to the PR supersedes the wait for the previous head.
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    name: Dependabot auto-merge
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 70
+    steps:
+      - name: Read Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - name: Apply the merge policy
+        id: policy
+        env:
+          GROUP: ${{ steps.meta.outputs.dependency-group }}
+          TYPE: ${{ steps.meta.outputs.update-type }}
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+          NAMES: ${{ steps.meta.outputs.dependency-names }}
+          VERSION_UPDATES: ${{ inputs.version-updates }}
+          HOLD: ${{ inputs.hold-dependencies }}
+        run: |
+          merge=false
+          held=""
+          IFS=',' read -ra holds <<< "$HOLD"
+          IFS=',' read -ra names <<< "$NAMES"
+          for n in "${names[@]}"; do
+            n="${n# }"
+            for h in "${holds[@]}"; do
+              h="${h# }"; h="${h% }"
+              # shellcheck disable=SC2053 # h is a glob on purpose
+              [ -n "$h" ] && [[ "$n" == $h ]] && held="$n"
+            done
+          done
+          if [ -n "$held" ]; then
+            echo "held dependency $held -> merge=false"
+          elif [ "$TYPE" != "version-update:semver-major" ]; then
+            if [ "$GROUP" = "security" ]; then
+              merge=true
+            elif [ "$VERSION_UPDATES" = "true" ]; then
+              case "$ECOSYSTEM:$TYPE" in
+                terraform:*) ;;
+                docker:version-update:semver-patch | docker_compose:version-update:semver-patch | docker-compose:version-update:semver-patch) merge=true ;;
+                docker:* | docker_compose:* | docker-compose:*) ;;
+                *:version-update:semver-minor | *:version-update:semver-patch) merge=true ;;
+              esac
+            fi
+          fi
+          echo "group=${GROUP:-none} type=${TYPE:-unknown} ecosystem=$ECOSYSTEM names=$NAMES -> merge=$merge"
+          echo "merge=$merge" >> "$GITHUB_OUTPUT"
+
+      - name: Merge once the other checks pass
+        if: steps.policy.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ secrets.DEPENDABOT_AUTOMERGE_TOKEN }}
+          PR: ${{ github.event.pull_request.html_url }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SELF: ${{ inputs.check-name }}
+          MAX_WAIT_MINUTES: ${{ inputs.max-wait-minutes }}
+        run: |
+          if [ -z "$MERGE_TOKEN" ]; then
+            echo "::warning::DEPENDABOT_AUTOMERGE_TOKEN is not set; leaving this update for a human."
+            exit 0
+          fi
+          # REST check runs + commit statuses of the head commit, normalized to {name, state}.
+          # Not gh pr checks: on private repos it returned nothing to the Dependabot token, so the loop
+          # waited until the timeout instead of merging or failing.
+          # Only the newest run per name counts, so a re-run replaces an earlier failure.
+          poll() {
+            local runs statuses
+            runs=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" --jq '.check_runs[]') || return 1
+            statuses=$(gh api "repos/$REPO/commits/$HEAD_SHA/status" --jq '.statuses[]') || return 1
+            jq -s --arg self "$SELF" '
+              group_by(.name) | map(max_by(.id)) | map(select(.name != $self)) | map({name, state:
+                (if .status != "completed" then "pending"
+                 elif (.conclusion | IN("success")) then "pass"
+                 elif (.conclusion | IN("skipped", "neutral")) then "skip"
+                 else "fail" end)})' <<<"$runs" > runs.json
+            jq -s 'map({name: .context, state:
+                (if .state == "success" then "pass" elif .state == "pending" then "pending" else "fail" end)})' <<<"$statuses" > statuses.json
+            jq -s 'add' runs.json statuses.json
+          }
+          settled=0
+          idle=0
+          max_polls=$(( (MAX_WAIT_MINUTES > 60 ? 60 : MAX_WAIT_MINUTES) * 2 ))
+          for _ in $(seq 1 "$max_polls"); do
+            sleep 30
+            if ! checks=$(poll); then
+              echo "::warning::could not read the checks of $HEAD_SHA; retrying"
+              continue
+            fi
+            echo "checks: $(jq -c 'group_by(.state) | map({(.[0].state): length}) | add // {}' <<<"$checks")"
+            failed=$(jq -r '.[] | select(.state == "fail") | .name' <<<"$checks")
+            if [ -n "$failed" ]; then
+              echo "::error::not merging, failed checks: $(tr '\n' ',' <<<"$failed")"
+              exit 1
+            fi
+            pending=$(jq '[.[] | select(.state == "pending")] | length' <<<"$checks")
+            passed=$(jq '[.[] | select(.state == "pass")] | length' <<<"$checks")
+            if [ "$passed" -eq 0 ]; then
+              # No check ran on this PR (e.g. path filters skipped CI): nothing validated it, so
+              # leave it for a human instead of waiting for the timeout.
+              if [ "$pending" -eq 0 ]; then
+                idle=$((idle + 1))
+                if [ "$idle" -ge 20 ]; then
+                  echo "::notice::no other check ran on this PR; leaving it for a human."
+                  exit 0
+                fi
+              else
+                idle=0
+              fi
+              continue
+            fi
+            if [ "$pending" -eq 0 ]; then
+              # Require two consecutive settled polls so a slow-starting workflow is not missed.
+              settled=$((settled + 1))
+              if [ "$settled" -ge 2 ]; then
+                GH_TOKEN="$MERGE_TOKEN" gh pr merge "$PR" --rebase --match-head-commit "$HEAD_SHA"
+                exit 0
+              fi
+            else
+              settled=0
+            fi
+          done
+          echo "::error::timed out waiting for the other checks"
+          exit 1
