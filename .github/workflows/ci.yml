@@ -54,6 +54,14 @@ jobs:
           working-directory: tests/fixtures/npm
       - run: test "${{ steps.node.outputs.package-manager }}" = npm
 
+      # package.json without packageManager: the version comes from the input.
+      - id: pnpm
+        uses: ./actions/setup-node
+        with:
+          working-directory: tests/fixtures/pnpm
+          pnpm-version: "10"
+      - run: test "${{ steps.pnpm.outputs.package-manager }}" = pnpm && pnpm --version
+
       - uses: ./actions/seal
         with:
           tools-only: "true"
