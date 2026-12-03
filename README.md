@@ -29,6 +29,23 @@ latest compatible release.
 - **A push to main does not rerun checks a pull request already passed on the same
   tree** (`verified-tree`).
 
+## Names
+
+Every repository uses the same workflow files and names, so a run reads the same everywhere:
+
+| File | `name:` | Jobs |
+|---|---|---|
+| `ci.yml` | CI | Test, Lint (one job when they are short) |
+| `deploy-dev.yml` | Deploy dev | Deploy dev |
+| `deploy-prod.yml` | Deploy prod | Check verified tree, Test, Build, Seal secret (env), Deploy, Notify failure |
+| `housekeeping.yml` | Housekeeping | Housekeeping |
+| `dependabot-auto-merge.yml` | Dependabot auto-merge | auto-merge (calls the shared workflow) |
+
+Cloudflare apps use `deploy.yml` (Deploy) with Deploy staging / Deploy production jobs.
+Steps are short imperative phrases in sentence case: Check out, Set up Go, Run tests, Tag
+version, Build and push image, Seal secret, Update zarv-applications, Roll out dev, Roll out
+prod, Notify Slack.
+
 ## Components
 
 | Component | Use |
