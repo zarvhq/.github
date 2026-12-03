@@ -196,10 +196,18 @@ jobs:
       version: ${{ inputs.version }}
       image: ${{ vars.GCP_REGISTRY }}/${{ inputs.environment == 'prod' && vars.PROD_GCP_PROJECT_ID || vars.DEV_GCP_PROJECT_ID }}/apps/my-service
       argocd-server: ${{ inputs.environment == 'prod' && vars.ARGOCD_SERVER_PROD || vars.ARGOCD_SERVER_DEV }}
-    secrets: inherit
+    secrets:   # only what it uses, rather than inherit
+      DEV_GCP_SERVICE_ACCOUNT: ${{ secrets.DEV_GCP_SERVICE_ACCOUNT }}
+      PROD_GCP_SERVICE_ACCOUNT: ${{ secrets.PROD_GCP_SERVICE_ACCOUNT }}
+      SERVICE_ACCOUNT_SSH: ${{ secrets.SERVICE_ACCOUNT_SSH }}
+      ARGOCD_TOKEN_DEV: ${{ secrets.ARGOCD_TOKEN_DEV }}
+      ARGOCD_TOKEN_PROD: ${{ secrets.ARGOCD_TOKEN_PROD }}
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+      SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
 ```
 
-It checks the version exists in the target registry, moves only the image (sealed secrets
+Call it from main only (`if: github.ref == 'refs/heads/main'` on the job). It checks the version exists in the target registry, moves only the image (sealed secrets
 stay), and shares the `deploy-dev` / `deploy-prod` concurrency group with the pipelines.
 
 ### verified-tree
