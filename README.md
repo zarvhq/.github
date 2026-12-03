@@ -39,6 +39,7 @@ Every repository uses the same workflow files and names, so a run reads the same
 | `deploy-dev.yml` | Deploy dev | Deploy dev |
 | `deploy-prod.yml` | Deploy prod | Check verified tree, Test, Build, Seal secret (env), Deploy, Notify failure |
 | `deploy-version.yml` | Deploy version | Deploy <version> to <env> (calls the shared workflow) |
+| `dev-lock.yml` | Dev lock | Dev lock (action) (calls the shared workflow) |
 | `housekeeping.yml` | Housekeeping | Housekeeping |
 | `dependabot-auto-merge.yml` | Dependabot auto-merge | auto-merge (calls the shared workflow) |
 
@@ -60,6 +61,7 @@ prod, Notify Slack.
 | [`actions/gitops-update`](actions/gitops-update/action.yml) | One commit of image bumps and SealedSecrets to the GitOps repository, retried on races |
 | [`actions/version-tag`](actions/version-tag/action.yml) | SemVer tag and GitHub Release on main (rerun-safe); dev image versions on branches without git tags |
 | [`actions/notify`](actions/notify/action.yml) | Slack result as the last step of a job, not a separate job |
+| [`actions/dev-lock`](actions/dev-lock/action.yml) + [`dev-lock.yml`](.github/workflows/dev-lock.yml) | One branch at a time on the shared dev: a branch deploy claims it, a merge to main releases it, a manual workflow unlocks it |
 | [`housekeeping.yml`](.github/workflows/housekeeping.yml) | Weekly prune of dev tags, stale caches and old deployments |
 | [`deploy-version.yml`](.github/workflows/deploy-version.yml) | Manual redeploy or rollback of an existing version to dev or prod |
 | [`dependabot-auto-merge.yml`](.github/workflows/dependabot-auto-merge.yml) | Merges Dependabot updates by policy once the other checks pass |
@@ -210,6 +212,21 @@ jobs:
 
 Call it from main only (`if: github.ref == 'refs/heads/main'` on the job). It checks the version exists in the target registry, moves only the image (sealed secrets
 stay), and shares the `deploy-dev` / `deploy-prod` concurrency group with the pipelines.
+
+### dev-lock
+
+```yaml
+# deploy-dev.yml, first step of the deploy job (permissions: contents: write, actions: write)
+- uses: zarvhq/.github/actions/dev-lock@v1
+  with: { action: claim }
+# deploy-prod.yml, any job that always runs (permissions: contents: write)
+- uses: zarvhq/.github/actions/dev-lock@v1
+  with: { action: release }
+```
+
+Another branch holding dev cancels the deploy (reported as cancelled, with the holder's name).
+The manual `Dev lock` workflow (see the header of `.github/workflows/dev-lock.yml`) shows,
+releases or claims it.
 
 ### verified-tree
 

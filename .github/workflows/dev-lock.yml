@@ -1,0 +1,45 @@
+name: Dev lock
+
+# Reusable: manual control of a repository's dev lock (actions/dev-lock), for a stuck lock
+# or a branch abandoned while holding dev.
+#
+# Caller (.github/workflows/dev-lock.yml in the repository):
+#   on:
+#     workflow_dispatch:
+#       inputs:
+#         action: { type: choice, options: [status, release, claim], default: status }
+#         branch: { type: string, default: "", description: "branch to claim (claim only)" }
+#   permissions: { contents: write }
+#   jobs:
+#     dev-lock:
+#       uses: zarvhq/.github/.github/workflows/dev-lock.yml@v1
+#       with: { action: "${{ inputs.action }}", branch: "${{ inputs.branch }}" }
+
+on:
+  workflow_call:
+    inputs:
+      action:
+        description: status, release or claim
+        type: string
+        default: status
+      branch:
+        description: Branch to claim (action=claim)
+        type: string
+        default: ""
+      runner:
+        description: Runner label
+        type: string
+        default: ubuntu-latest-arm64
+
+jobs:
+  dev-lock:
+    name: Dev lock (${{ inputs.action }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 3
+    steps:
+      - name: Run dev lock
+        uses: zarvhq/.github/actions/dev-lock@v1
+        with:
+          action: ${{ inputs.action }}
+          branch: ${{ inputs.branch }}
+          on-contention: fail

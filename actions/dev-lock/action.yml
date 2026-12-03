@@ -1,0 +1,104 @@
+name: dev-lock
+description: >
+  Advisory lock on a repository's shared dev environment. The holder (a branch name) lives in
+  the file `holder` on the orphan branch ci-dev-lock, read and written through the contents API
+  with the job's token. A branch deploy claims dev; a merge to main releases it; the manual
+  Dev lock workflow shows, releases or claims it. The lock branch is created on first use.
+  Contention (another branch holds dev) cancels the run, so it reports cancelled, not failed.
+
+inputs:
+  action:
+    description: claim, release or status
+    required: true
+  branch:
+    description: Branch that claims dev (action=claim)
+    default: ${{ github.ref_name }}
+  token:
+    description: Token with contents:write (and actions:write to cancel on contention)
+    default: ${{ github.token }}
+  on-contention:
+    description: "cancel (the run reports cancelled) or fail"
+    default: cancel
+  lock-branch:
+    description: Branch that holds the lock file
+    default: ci-dev-lock
+
+outputs:
+  holder:
+    description: Branch holding dev after this step ('' when unlocked)
+    value: ${{ steps.lock.outputs.holder }}
+
+runs:
+  using: composite
+  steps:
+    - id: lock
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        ACTION: ${{ inputs.action }}
+        BRANCH: ${{ inputs.branch }}
+        ON_CONTENTION: ${{ inputs.on-contention }}
+        LOCK_BRANCH: ${{ inputs.lock-branch }}
+        RUN_ID: ${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        read_holder() {  # sets holder and sha; both empty when unlocked
+          local resp
+          if resp=$(gh api "repos/$REPO/contents/holder?ref=$LOCK_BRANCH" 2>/dev/null); then
+            holder=$(printf '%s' "$resp" | jq -r .content | base64 -d | tr -d '[:space:]')
+            sha=$(printf '%s' "$resp" | jq -r .sha)
+          else
+            holder=""; sha=""
+          fi
+        }
+        ensure_branch() {
+          gh api "repos/$REPO/git/ref/heads/$LOCK_BRANCH" >/dev/null 2>&1 && return 0
+          tree=$(gh api -X POST "repos/$REPO/git/trees" -f 'tree[][path]=README.md' -f 'tree[][mode]=100644' \
+            -f 'tree[][type]=blob' -f 'tree[][content]=Advisory lock of the shared dev environment (zarvhq/.github actions/dev-lock).' --jq .sha)
+          commit=$(gh api -X POST "repos/$REPO/git/commits" -f message="dev-lock: create" -f tree="$tree" --jq .sha)
+          gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$LOCK_BRANCH" -f sha="$commit" >/dev/null 2>&1 || true
+        }
+        contention() {
+          echo "holder=$holder" >> "$GITHUB_OUTPUT"
+          echo "::warning::dev is held by '$holder'. Merge it to main (releases dev) or run the Dev lock workflow before deploying '$BRANCH'."
+          if [ "$ON_CONTENTION" = cancel ]; then
+            gh run cancel "$RUN_ID" -R "$REPO" || true
+            sleep 600  # wait to be cancelled, so the run reports cancelled rather than failed
+          fi
+          exit 1
+        }
+        case "$ACTION" in
+          status)
+            read_holder
+            if [ -n "$holder" ]; then echo "dev held by $holder"; else echo "dev is free"; fi
+            ;;
+          claim)
+            [ -n "$BRANCH" ] || { echo "::error::claim needs a branch"; exit 1; }
+            ensure_branch
+            read_holder
+            if [ -n "$holder" ] && [ "$holder" != "$BRANCH" ]; then contention; fi
+            args=(-X PUT "repos/$REPO/contents/holder" -f "message=dev-lock: claim by $BRANCH"
+              -f "content=$(printf '%s' "$BRANCH" | base64 | tr -d '\n')" -f "branch=$LOCK_BRANCH")
+            [ -n "$sha" ] && args+=(-f "sha=$sha")
+            if ! gh api "${args[@]}" >/dev/null 2>&1; then
+              # Another claim landed between the read and the write: the file's sha changed.
+              read_holder
+              [ "$holder" = "$BRANCH" ] || contention
+            fi
+            holder=$BRANCH
+            echo "dev held by $BRANCH"
+            ;;
+          release)
+            read_holder
+            if [ -z "$sha" ]; then echo "dev is already free"
+            else
+              gh api -X DELETE "repos/$REPO/contents/holder" -f "message=dev-lock: release (was $holder)" \
+                -f "sha=$sha" -f "branch=$LOCK_BRANCH" >/dev/null
+              echo "dev released (was $holder)"
+            fi
+            holder=""
+            ;;
+          *) echo "::error::action must be claim, release or status"; exit 1 ;;
+        esac
+        echo "holder=$holder" >> "$GITHUB_OUTPUT"
