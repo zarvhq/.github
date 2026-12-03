@@ -14,6 +14,7 @@ name: Deploy version
 #         version: { type: string, required: true, description: "e.g. v1.42.0" }
 #   jobs:
 #     deploy:
+#       if: github.ref == 'refs/heads/main'
 #       uses: zarvhq/.github/.github/workflows/deploy-version.yml@v1
 #       with:
 #         environment: ${{ inputs.environment }}
@@ -21,7 +22,7 @@ name: Deploy version
 #         image: ${{ vars.GCP_REGISTRY }}/${{ inputs.environment == 'prod' && vars.PROD_GCP_PROJECT_ID || vars.DEV_GCP_PROJECT_ID }}/apps/my-service
 #         argocd-server: ${{ inputs.environment == 'prod' && vars.ARGOCD_SERVER_PROD || vars.ARGOCD_SERVER_DEV }}
 #         # github-environment: ${{ inputs.environment == 'prod' && 'production' || 'staging' }}
-#       secrets: inherit
+#       secrets: { ... }   # only the ones listed under secrets below
 
 on:
   workflow_call:
