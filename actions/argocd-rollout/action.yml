@@ -31,8 +31,8 @@ inputs:
     description: Seconds for the sync and for the wait
     default: "180"
   argocd-version:
-    description: Argo CD CLI version
-    default: v2.14.0
+    description: Argo CD CLI version without the leading v (the version every repository installs today)
+    default: 3.3.2
 runs:
   using: composite
   steps:
