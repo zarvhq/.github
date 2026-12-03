@@ -190,6 +190,7 @@ on:
       version: { type: string, required: true, description: "e.g. v1.42.0" }
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     uses: zarvhq/.github/.github/workflows/deploy-version.yml@v1
     with:
       environment: ${{ inputs.environment }}
