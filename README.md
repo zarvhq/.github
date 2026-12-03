@@ -38,6 +38,7 @@ Every repository uses the same workflow files and names, so a run reads the same
 | `ci.yml` | CI | Test, Lint (one job when they are short) |
 | `deploy-dev.yml` | Deploy dev | Deploy dev |
 | `deploy-prod.yml` | Deploy prod | Check verified tree, Test, Build, Seal secret (env), Deploy, Notify failure |
+| `deploy-version.yml` | Deploy version | Deploy <version> to <env> (calls the shared workflow) |
 | `housekeeping.yml` | Housekeeping | Housekeeping |
 | `dependabot-auto-merge.yml` | Dependabot auto-merge | auto-merge (calls the shared workflow) |
 
@@ -60,6 +61,7 @@ prod, Notify Slack.
 | [`actions/version-tag`](actions/version-tag/action.yml) | SemVer tag and GitHub Release on main (rerun-safe); dev image versions on branches without git tags |
 | [`actions/notify`](actions/notify/action.yml) | Slack result as the last step of a job, not a separate job |
 | [`housekeeping.yml`](.github/workflows/housekeeping.yml) | Weekly prune of dev tags, stale caches and old deployments |
+| [`deploy-version.yml`](.github/workflows/deploy-version.yml) | Manual redeploy or rollback of an existing version to dev or prod |
 | [`dependabot-auto-merge.yml`](.github/workflows/dependabot-auto-merge.yml) | Merges Dependabot updates by policy once the other checks pass |
 
 ### setup-go
@@ -175,6 +177,30 @@ jobs:
     #   hold-dependencies: "next,@sentry/*"
     secrets: inherit
 ```
+
+### deploy-version
+
+```yaml
+# .github/workflows/deploy-version.yml in the repository: rollback or redeploy from the Actions tab
+name: Deploy version
+on:
+  workflow_dispatch:
+    inputs:
+      environment: { type: choice, options: [dev, prod], required: true }
+      version: { type: string, required: true, description: "e.g. v1.42.0" }
+jobs:
+  deploy:
+    uses: zarvhq/.github/.github/workflows/deploy-version.yml@v1
+    with:
+      environment: ${{ inputs.environment }}
+      version: ${{ inputs.version }}
+      image: ${{ vars.GCP_REGISTRY }}/${{ inputs.environment == 'prod' && vars.PROD_GCP_PROJECT_ID || vars.DEV_GCP_PROJECT_ID }}/apps/my-service
+      argocd-server: ${{ inputs.environment == 'prod' && vars.ARGOCD_SERVER_PROD || vars.ARGOCD_SERVER_DEV }}
+    secrets: inherit
+```
+
+It checks the version exists in the target registry, moves only the image (sealed secrets
+stay), and shares the `deploy-dev` / `deploy-prod` concurrency group with the pipelines.
 
 ### verified-tree
 

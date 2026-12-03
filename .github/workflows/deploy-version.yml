@@ -1,0 +1,157 @@
+name: Deploy version
+
+# Reusable: ships a version that already exists to dev or prod (a rollback, or a redeploy).
+# Nothing here builds, tags or releases: the version's image was built by the pipeline that
+# produced it, so a redeploy is two facts (which version, which environment) plus the rollout.
+# Image only: sealed secrets stay as they are, so rolling the binary back does not also roll
+# back credentials the cluster is using.
+#
+# Caller (.github/workflows/deploy-version.yml in the repository):
+#   on:
+#     workflow_dispatch:
+#       inputs:
+#         environment: { type: choice, options: [dev, prod], required: true }
+#         version: { type: string, required: true, description: "e.g. v1.42.0" }
+#   jobs:
+#     deploy:
+#       uses: zarvhq/.github/.github/workflows/deploy-version.yml@v1
+#       with:
+#         environment: ${{ inputs.environment }}
+#         version: ${{ inputs.version }}
+#         image: ${{ vars.GCP_REGISTRY }}/${{ inputs.environment == 'prod' && vars.PROD_GCP_PROJECT_ID || vars.DEV_GCP_PROJECT_ID }}/apps/my-service
+#         argocd-server: ${{ inputs.environment == 'prod' && vars.ARGOCD_SERVER_PROD || vars.ARGOCD_SERVER_DEV }}
+#         # github-environment: ${{ inputs.environment == 'prod' && 'production' || 'staging' }}
+#       secrets: inherit
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: dev or prod (selects the GitOps directory, credentials and Argo CD token)
+        type: string
+        required: true
+      version:
+        description: Existing version (vX.Y.Z; dev also accepts a branch version vX.Y.Z-<branch>.<sha>)
+        type: string
+        required: true
+      image:
+        description: Image without tag in the target environment's registry
+        type: string
+        required: true
+      argocd-server:
+        description: Argo CD server of the target environment
+        type: string
+        required: true
+      app:
+        description: Argo CD application and kustomize image name (default the repository name)
+        type: string
+        default: ""
+      gitops-dir:
+        description: Kustomization directory in zarv-applications (default apps/<environment>/<app>)
+        type: string
+        default: ""
+      github-environment:
+        description: GitHub Environment the job binds, for its secrets and reviewers (default the environment)
+        type: string
+        default: ""
+      runner:
+        description: Runner label
+        type: string
+        default: ubuntu-latest-arm64
+    secrets:
+      DEV_GCP_SERVICE_ACCOUNT:
+        required: false
+      PROD_GCP_SERVICE_ACCOUNT:
+        required: false
+      SERVICE_ACCOUNT_SSH:
+        required: false
+      ARGOCD_TOKEN_DEV:
+        required: false
+      ARGOCD_TOKEN_PROD:
+        required: false
+      CF_ACCESS_CLIENT_ID:
+        required: false
+      CF_ACCESS_CLIENT_SECRET:
+        required: false
+      SLACK_WEBHOOK:
+        required: false
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.version }} to ${{ inputs.environment }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    # Reviewers configured on this Environment are the human gate on prod.
+    environment: ${{ inputs.github-environment || inputs.environment }}
+    # Shares the group of the repository's own deploys (deploy-dev / deploy-prod), so a
+    # redeploy never syncs the same Argo CD app at the same time as a pipeline. Never cancelled.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      APP: ${{ inputs.app || github.event.repository.name }}
+      TARGET_ENV: ${{ inputs.environment }}
+      VERSION: ${{ inputs.version }}
+      IMAGE: ${{ inputs.image }}
+    steps:
+      # The version is operator input that becomes a gcloud argument and a commit message:
+      # bound to an env var and shape-checked before anything uses it.
+      - name: Check inputs
+        run: |
+          set -euo pipefail
+          case "$TARGET_ENV" in
+            prod) re='^v[0-9]+\.[0-9]+\.[0-9]+$' ;;
+            dev) re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' ;;
+            *) echo "::error::environment must be dev or prod (got: $TARGET_ENV)"; exit 1 ;;
+          esac
+          if ! printf '%s' "$VERSION" | grep -Eq "$re"; then
+            echo "::error::$TARGET_ENV takes a version like v1.2.3 (dev also v1.2.3-branch.abc1234), got: $VERSION"
+            exit 1
+          fi
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          credentials_json: ${{ inputs.environment == 'prod' && secrets.PROD_GCP_SERVICE_ACCOUNT || secrets.DEV_GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      # Only main builds into the prod registry: a version minted by a branch exists in dev
+      # alone. Deploying it to prod would commit and sync cleanly, then fail as
+      # ImagePullBackOff minutes later, so it is resolved here first.
+      - name: Check the version exists in the registry
+        run: |
+          if ! gcloud artifacts docker images describe "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$VERSION not found: that version was never built into the $TARGET_ENV registry"
+            exit 1
+          fi
+
+      - name: Update zarv-applications
+        uses: zarvhq/.github/actions/gitops-update@v1
+        with:
+          ssh-private-key: ${{ secrets.SERVICE_ACCOUNT_SSH }}
+          images: |
+            ${{ inputs.gitops-dir || format('apps/{0}/{1}', inputs.environment, env.APP) }} ${{ env.APP }}=${{ env.IMAGE }}:${{ env.VERSION }}
+          message: "chore: deploy ${{ env.APP }} ${{ env.VERSION }} to ${{ env.TARGET_ENV }}"
+
+      - name: Roll out ${{ inputs.environment }}
+        uses: zarvhq/.github/actions/argocd-rollout@v1
+        with:
+          app: ${{ env.APP }}
+          server: ${{ inputs.argocd-server }}
+          auth-token: ${{ inputs.environment == 'prod' && secrets.ARGOCD_TOKEN_PROD || secrets.ARGOCD_TOKEN_DEV }}
+          cf-client-id: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          cf-client-secret: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+
+      - name: Notify Slack
+        if: ${{ !cancelled() }}
+        uses: zarvhq/.github/actions/notify@v1
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK }}
+          status: ${{ job.status }}
+          title: ${{ env.APP }} (manual deploy)
+          details: |
+            Version: ${{ env.VERSION }}
+            Environment: ${{ env.TARGET_ENV }}
+            Triggered by: ${{ github.actor }}
