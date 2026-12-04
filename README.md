@@ -284,6 +284,7 @@ jobs:
     #   keep-dev-tags: 20
     #   deployment-max-age-days: 14
     #   cloudflare-pages-projects: '["my-app-staging"]'
+    #   cloudflare-keep-deployments: 10 # newest kept per project and environment: rollback points
     secrets: inherit
 ```
 
