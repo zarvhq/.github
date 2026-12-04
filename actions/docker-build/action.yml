@@ -3,7 +3,7 @@ description: >
   Builds with Buildx for the runner's own architecture (no QEMU) and keeps the layer
   cache in the image registry instead of the GitHub Actions cache, which is capped at
   10 GB per repository. On Artifact Registry the cache goes to the buildcache repository
-  of the same project (<host>/<project>/buildcache/<name>:buildcache-<arch>), because the
+  of the same project (<host>/<project>/buildcache/<repo>/<name>:buildcache-<arch>), because the
   image repository has immutable tags and the cache tag is rewritten on every merge.
   Only a push to the default branch writes the cache; every build reads it; a failed
   cache write never fails the build. Log in to the registry before this step.
@@ -83,8 +83,10 @@ runs:
           printf '%s\n' "$TAGS" | sed '/^[[:space:]]*$/d; s/^[[:space:]]*//' | sed "s|^|$IMAGE:|"
           echo "EOF"
           if [ "$CACHE" = registry ]; then
-            # Artifact Registry: <host>/<project>/<repo>/<name> -> <host>/<project>/buildcache/<name>
-            cache_image=${CACHE_IMAGE:-$(printf '%s' "$IMAGE" | sed -E 's#^([a-z0-9-]+-docker\.pkg\.dev/[^/]+)/[^/]+/#\1/buildcache/#')}
+            # Artifact Registry: <host>/<project>/<repo>/<name> -> <host>/<project>/buildcache/<repo>/<name>
+            cache_image=${CACHE_IMAGE:-$(printf '%s' "$IMAGE" | sed -E 's#^([a-z0-9-]+-docker\.pkg\.dev/[^/]+)/([^/]+)/#\1/buildcache/\2/#')}
+            # A comma would smuggle extra options into the buildx cache spec.
+            case "$cache_image" in *,*|*[[:space:]]*) echo "::error::invalid cache image: $cache_image"; exit 1 ;; esac
             echo "cache-from=type=registry,ref=$cache_image:buildcache-$arch"
             # image-manifest + OCI media types: the cache format Artifact Registry accepts.
             [ "$save" = true ] && echo "cache-to=type=registry,ref=$cache_image:buildcache-$arch,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" || echo "cache-to="

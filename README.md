@@ -100,7 +100,7 @@ prod, Notify Slack.
       latest
 ```
 
-On Artifact Registry the cache is stored at `<host>/<project>/buildcache/<name>:buildcache-<arch>`,
+On Artifact Registry the cache is stored at `<host>/<project>/buildcache/<repo>/<name>:buildcache-<arch>`,
 a repository apart from the images because their repository has immutable tags and the cache
 tag is rewritten on every merge (the `buildcache` repository and its 30-day cleanup live in
 zarv-infra-core). Other registries keep it at `<image>:buildcache-<arch>`. A failed cache
