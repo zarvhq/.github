@@ -100,8 +100,11 @@ prod, Notify Slack.
       latest
 ```
 
-The cache is stored at `<image>:buildcache-<arch>`; add an Artifact Registry cleanup
-policy that keeps tags matching `buildcache-*`.
+On Artifact Registry the cache is stored at `<host>/<project>/buildcache/<name>:buildcache-<arch>`,
+a repository apart from the images because their repository has immutable tags and the cache
+tag is rewritten on every merge (the `buildcache` repository and its 30-day cleanup live in
+zarv-infra-core). Other registries keep it at `<image>:buildcache-<arch>`. A failed cache
+write never fails the build.
 
 ### seal and argocd-rollout
 
