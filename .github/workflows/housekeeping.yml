@@ -12,7 +12,7 @@ name: Housekeeping
 #   on:
 #     schedule: [{ cron: "0 4 * * 1" }]
 #     workflow_dispatch:
-#   permissions: { actions: write, contents: write, deployments: write }
+#   permissions: { actions: write, contents: write, deployments: write, pull-requests: read }
 #   jobs:
 #     housekeeping:
 #       uses: zarvhq/.github/.github/workflows/housekeeping.yml@v1

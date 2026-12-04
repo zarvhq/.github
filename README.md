@@ -228,6 +228,8 @@ stay), and shares the `deploy-dev` / `deploy-prod` concurrency group with the pi
 ```
 
 Another branch holding dev cancels the deploy (reported as cancelled, with the holder's name).
+Deploy dev and Deploy prod both ignore docs-only pushes (`paths-ignore: ["**.md", docs/**]`),
+so a docs change never claims dev and every claim is released by the merge that deploys it.
 The manual `Dev lock` workflow (see the header of `.github/workflows/dev-lock.yml`) shows,
 releases or claims it.
 
@@ -274,6 +276,7 @@ permissions:
   actions: write
   contents: write
   deployments: write
+  pull-requests: read # cache pruning keeps the caches of open pull requests
 jobs:
   housekeeping:
     uses: zarvhq/.github/.github/workflows/housekeeping.yml@v1
