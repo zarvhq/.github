@@ -50,10 +50,10 @@ inputs:
 outputs:
   digest:
     description: Image digest
-    value: ${{ steps.build.outputs.digest }}
+    value: ${{ steps.build.outputs.digest || steps.existing.outputs.digest }}
   image-ref:
     description: <image>@<digest>
-    value: ${{ inputs.image }}@${{ steps.build.outputs.digest }}
+    value: ${{ inputs.image }}@${{ steps.build.outputs.digest || steps.existing.outputs.digest }}
 runs:
   using: composite
   steps:
@@ -64,6 +64,7 @@ runs:
       env:
         IMAGE: ${{ inputs.image }}
         TAGS: ${{ inputs.tags }}
+        LABELS: ${{ inputs.labels }}
         CACHE: ${{ inputs.cache }}
         SAVE: ${{ inputs.save-cache }}
         CACHE_IMAGE: ${{ inputs.cache-image }}
@@ -79,6 +80,10 @@ runs:
           *) [ "$EVENT" = push ] && [ "$REF" = "refs/heads/${DEFAULT_BRANCH:-main}" ] && save=true || save=false ;;
         esac
         {
+          echo "labels<<EOF"
+          printf '%s\n' "$LABELS" | sed '/^[[:space:]]*$/d'
+          echo "org.opencontainers.image.revision=$GITHUB_SHA"
+          echo "EOF"
           echo "tags<<EOF"
           printf '%s\n' "$TAGS" | sed '/^[[:space:]]*$/d; s/^[[:space:]]*//' | sed "s|^|$IMAGE:|"
           echo "EOF"
@@ -96,7 +101,39 @@ runs:
           fi
         } >> "$GITHUB_OUTPUT"
 
+    # A rerun of a commit whose image was already pushed (a later step failed) reuses it:
+    # registries with immutable tags refuse the push, and a rebuild would change the digest.
+    # Reused only on a rerun (run_attempt > 1) and only when every platform of the image
+    # carries this commit's revision label; otherwise an existing version tag fails the job.
+    # The label is not signed provenance: whoever can push to the registry could forge it.
+    # The first tag must be the version tag.
+    - id: existing
+      if: inputs.push == 'true'
+      shell: bash
+      env:
+        TAGS: ${{ steps.cfg.outputs.tags }}
+        SHA: ${{ github.sha }}
+        ATTEMPT: ${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        first=$(printf '%s\n' "$TAGS" | sed -n '1p')
+        manifest=$(docker buildx imagetools inspect "$first" --format '{{json .Manifest}}' 2>/dev/null) || exit 0
+        if [ "$ATTEMPT" -le 1 ]; then
+          echo "::error::$first already exists and this is not a rerun: refusing to reuse or overwrite it"
+          exit 1
+        fi
+        digest=$(printf '%s' "$manifest" | jq -r .digest)
+        revision=$(docker buildx imagetools inspect "$first" --format '{{json .Image}}' |
+          jq -r '(if has("config") then [.] else [.[]] end) | map(.config.Labels["org.opencontainers.image.revision"] // "") | unique | if length == 1 then .[0] else "mixed" end')
+        if [ "$revision" != "$SHA" ]; then
+          echo "::error::$first already exists for revision '${revision:-unknown}', not $SHA: refusing to reuse or overwrite it"
+          exit 1
+        fi
+        echo "::notice::$first already exists for this commit ($digest): reusing it instead of rebuilding"
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
     - id: build
+      if: steps.existing.outputs.digest == ''
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
       with:
         context: ${{ inputs.context }}
@@ -104,7 +141,7 @@ runs:
         target: ${{ inputs.target }}
         build-args: ${{ inputs.build-args }}
         secrets: ${{ inputs.secrets }}
-        labels: ${{ inputs.labels }}
+        labels: ${{ steps.cfg.outputs.labels }}
         platforms: ${{ inputs.platforms }}
         push: ${{ inputs.push }}
         tags: ${{ steps.cfg.outputs.tags }}
