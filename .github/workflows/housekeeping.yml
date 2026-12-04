@@ -49,6 +49,10 @@ on:
         description: JSON array of Cloudflare Pages projects to prune ('[]' disables)
         type: string
         default: "[]"
+      cloudflare-keep-deployments:
+        description: Newest Cloudflare Pages deployments kept per project and environment (rollback points)
+        type: number
+        default: 10
       dry-run:
         description: Print what would be deleted, delete nothing
         type: boolean
@@ -154,26 +158,45 @@ jobs:
         if: inputs.cloudflare-pages-projects != '[]'
         env:
           PROJECTS: ${{ inputs.cloudflare-pages-projects }}
+          KEEP: ${{ inputs.cloudflare-keep-deployments }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
         run: |
-          set -uo pipefail
+          set +e -uo pipefail  # errors are checked and reported per call, not by exiting on the first one
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error::CF_API_TOKEN and CF_ACCOUNT_ID are required"; exit 1
           fi
           auth="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          failed=0
           for project in $(printf '%s' "$PROJECTS" | jq -r '.[]'); do
             base="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$project/deployments"
-            while :; do
-              ids=$(curl -fsS -H "$auth" "$base?per_page=100" | jq -r '.result[].id') || break
-              [ -z "$ids" ] && break
-              if [ "$DRY_RUN" = true ]; then echo "$project: would prune $(printf '%s\n' "$ids" | wc -l) deployments"; break; fi
-              progressed=0
-              for id in $ids; do
-                code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$base/$id?force=true")
-                [ "$code" = 200 ] && progressed=1
+            for env in production preview; do
+              # List every page first (newest first), then delete: deleting while paging shifts the pages.
+              ids=""; page=1; ok=1
+              while :; do
+                resp=$(curl -sS -H "$auth" "$base?env=$env&page=$page")
+                if [ "$(printf '%s' "$resp" | jq -r '.success' 2>/dev/null)" != true ]; then
+                  echo "::error::$project ($env): listing deployments failed: $(printf '%s' "$resp" | jq -c '.errors' 2>/dev/null || printf '%s' "$resp" | head -c 300)"
+                  failed=1; ok=0; break
+                fi
+                ids+=$(printf '%s' "$resp" | jq -r '(.result // [])[].id')$'\n'
+                pages=$(printf '%s' "$resp" | jq -r '.result_info.total_pages // 1')
+                [ "$page" -ge "$pages" ] && break
+                page=$((page + 1))
               done
-              [ "$progressed" -eq 0 ] && break
+              [ "$ok" = 1 ] || continue
+              total=$(printf '%s' "$ids" | grep -c . || true)
+              old=$(printf '%s' "$ids" | grep . | tail -n +"$((KEEP + 1))" || true)  # grep exits 1 on an empty environment
+              count=$(printf '%s' "$old" | grep -c . || true)
+              if [ "$DRY_RUN" = true ]; then
+                echo "$project ($env): would delete $count of $total deployments, keeping the newest $KEEP"; continue
+              fi
+              deleted=0
+              for id in $old; do
+                code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$base/$id?force=true")
+                if [ "$code" = 200 ]; then deleted=$((deleted + 1)); else echo "kept $id (http $code)"; fi
+              done
+              echo "$project ($env): deleted $deleted of $count old deployments, kept the newest $KEEP"
             done
-            echo "$project: done"
           done
+          exit "$failed"
