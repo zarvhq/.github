@@ -37,6 +37,10 @@ name: SAST
 on:
   workflow_call:
     inputs:
+      runner:
+        description: Runner label
+        type: string
+        default: ubuntu-latest-arm64
       enforce:
         description: Fail on any secret or ERROR-severity Semgrep finding (leave false for the first month)
         type: boolean
@@ -48,7 +52,7 @@ permissions:
 jobs:
   scan:
     name: SAST and secrets
-    runs-on: ubuntu-latest-arm64
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 15
     env:
       SEMGREP_IMAGE: semgrep/semgrep:1.179.0

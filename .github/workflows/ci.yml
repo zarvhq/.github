@@ -85,3 +85,5 @@ jobs:
   # Dogfood: this repository's own SAST, which also exercises the component on every change.
   sast:
     uses: ./.github/workflows/sast.yml
+    with:
+      runner: ubuntu-24.04-arm # public repository: the free ARM runner
