@@ -1,0 +1,131 @@
+name: SAST
+
+# Reusable SAST (Semgrep) and secret detection (Gitleaks) for every zarvhq repository:
+# CTL-014 c02 of the security program (zarvhq/security). One ARM job:
+# - pull request: only what the PR adds (Semgrep against the base, Gitleaks over the
+#   PR's commits);
+# - push: only what the push adds (before..after);
+# - schedule / workflow_dispatch: the whole tree and the full git history.
+#
+# The SARIF reports are uploaded as a workflow artifact, not to code scanning, which
+# needs GitHub Advanced Security on private repositories (not bought). The
+# security program's evidence (EVD-004) reads the caller's run history instead: the
+# caller file must be .github/workflows/sast.yml, and the weekly schedule keeps a
+# recent successful run.
+#
+# Report-only by default. A newly onboarded repository stays report-only for its first
+# month, then passes `enforce: true`: any Gitleaks match, or any Semgrep finding at
+# ERROR severity, fails the job.
+#
+# Caller (.github/workflows/sast.yml in the repo; also the org workflow template):
+#   name: SAST
+#   on:
+#     pull_request:
+#     push: { branches: [main] }
+#     schedule: [{ cron: "0 5 * * 1" }]
+#     workflow_dispatch:
+#   concurrency:
+#     group: ${{ github.workflow }}-${{ github.ref }}
+#     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+#   permissions: { contents: read }
+#   jobs:
+#     sast:
+#       uses: zarvhq/.github/.github/workflows/sast.yml@v1
+#       with:
+#         enforce: false # true after the first month
+
+on:
+  workflow_call:
+    inputs:
+      enforce:
+        description: Fail on any secret or ERROR-severity Semgrep finding (leave false for the first month)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: SAST and secrets
+    runs-on: ubuntu-latest-arm64
+    timeout-minutes: 15
+    env:
+      SEMGREP_IMAGE: semgrep/semgrep:1.179.0
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 # linux_arm64
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          # Full history: Gitleaks reads commits, and the diff scans need the base.
+          # The largest zarvhq repository is about 35 MB of history.
+          fetch-depth: 0
+
+      - name: Choose scan range
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          base="" commits=""
+          case "$EVENT" in
+            # The checkout is the merge commit: parent 1 is the base, parent 2 the PR head.
+            pull_request) base=$(git rev-parse HEAD^1); commits="$base..$(git rev-parse HEAD^2)" ;;
+            # A new branch has no before, and a force push's before may be gone: scan it all.
+            push) if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then base=$BEFORE; commits="$BEFORE..$AFTER"; fi ;;
+          esac
+          { echo "base=$base"; echo "commits=$commits"; } >> "$GITHUB_OUTPUT"
+          echo "${commits:-full scan: whole tree and history}"
+
+      - name: Run Semgrep
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+        run: |
+          # The container's git runs as another user than the checkout's owner.
+          docker run --rm -v "$PWD:/src" -v "$RUNNER_TEMP:/out" -w /src \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            "$SEMGREP_IMAGE" semgrep scan --config=p/default --metrics=off \
+            --sarif --output=/out/semgrep.sarif ${BASE:+--baseline-commit="$BASE"} .
+
+      - name: Run Gitleaks
+        env:
+          COMMITS: ${{ steps.range.outputs.commits }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_arm64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c --quiet -
+          tar -xzf gitleaks.tar.gz gitleaks
+          cd "$GITHUB_WORKSPACE"
+          # --redact: the report is an artifact anyone with read access can download; it
+          # shows where a secret is, never its value. Exit code 0: enforcement is below.
+          "$RUNNER_TEMP/gitleaks" git . ${COMMITS:+--log-opts="$COMMITS"} --no-banner --redact \
+            --exit-code 0 --report-format sarif --report-path "$RUNNER_TEMP/gitleaks.sarif"
+
+      - name: Upload reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: sast-sarif
+          path: |
+            ${{ runner.temp }}/semgrep.sarif
+            ${{ runner.temp }}/gitleaks.sarif
+          retention-days: 90
+
+      - name: Count findings
+        env:
+          ENFORCE: ${{ inputs.enforce }}
+        run: |
+          # Semgrep maps rule severity ERROR to SARIF level "error".
+          errors=$(jq '[.runs[].results[] | select(.level == "error")] | length' "$RUNNER_TEMP/semgrep.sarif")
+          all=$(jq '[.runs[].results[]] | length' "$RUNNER_TEMP/semgrep.sarif")
+          secrets=$(jq '[.runs[].results[]] | length' "$RUNNER_TEMP/gitleaks.sarif")
+          echo "Semgrep: $all finding(s), $errors at ERROR severity. Gitleaks: $secrets secret(s)."
+          echo "Reports: the sast-sarif artifact of this run."
+          if [ "$ENFORCE" = true ] && [ "$((errors + secrets))" -gt 0 ]; then
+            [ "$secrets" = 0 ] || echo "::error::$secrets secret(s) found by Gitleaks: rotate them, then remove them from the history."
+            [ "$errors" = 0 ] || echo "::error::$errors Semgrep finding(s) at ERROR severity."
+            exit 1
+          fi

@@ -1,0 +1,25 @@
+name: SAST
+
+# SAST (Semgrep) and secret detection (Gitleaks), CTL-014 c02. Keep this file name:
+# the security program's evidence looks for .github/workflows/sast.yml.
+on:
+  pull_request:
+  push:
+    branches: [$default-branch]
+  # Weekly full scan of the whole tree and git history.
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  sast:
+    uses: zarvhq/.github/.github/workflows/sast.yml@v1
+    with:
+      enforce: false # report-only for the first month, then true
