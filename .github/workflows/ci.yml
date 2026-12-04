@@ -81,3 +81,7 @@ jobs:
           echo "preview tag ${{ steps.version.outputs.tag }}"
           [ "${{ steps.version.outputs.created }}" = false ]
           case "${{ steps.version.outputs.tag }}" in v*-*.*) ;; *) exit 1 ;; esac
+
+  # Dogfood: this repository's own SAST, which also exercises the component on every change.
+  sast:
+    uses: ./.github/workflows/sast.yml

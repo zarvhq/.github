@@ -41,6 +41,7 @@ Every repository uses the same workflow files and names, so a run reads the same
 | `deploy-version.yml` | Deploy version | Deploy <version> to <env> (calls the shared workflow) |
 | `dev-lock.yml` | Dev lock | Dev lock (action) (calls the shared workflow) |
 | `housekeeping.yml` | Housekeeping | Housekeeping |
+| `sast.yml` | SAST | SAST and secrets (calls the shared workflow) |
 | `dependabot-auto-merge.yml` | Dependabot auto-merge | auto-merge (calls the shared workflow) |
 
 Cloudflare apps use `deploy.yml` (Deploy) with Deploy staging / Deploy production jobs.
@@ -62,6 +63,7 @@ prod, Notify Slack.
 | [`actions/version-tag`](actions/version-tag/action.yml) | SemVer tag and GitHub Release on main (rerun-safe); dev image versions on branches without git tags |
 | [`actions/notify`](actions/notify/action.yml) | Slack result as the last step of a job, not a separate job |
 | [`actions/dev-lock`](actions/dev-lock/action.yml) + [`dev-lock.yml`](.github/workflows/dev-lock.yml) | One branch at a time on the shared dev: a branch deploy claims it, a merge to main releases it, a manual workflow unlocks it |
+| [`sast.yml`](.github/workflows/sast.yml) | Semgrep and Gitleaks on the changes of every PR and push, full scan weekly (CTL-014) |
 | [`housekeeping.yml`](.github/workflows/housekeeping.yml) | Weekly prune of dev tags, stale caches and old deployments |
 | [`deploy-version.yml`](.github/workflows/deploy-version.yml) | Manual redeploy or rollback of an existing version to dev or prod |
 | [`dependabot-auto-merge.yml`](.github/workflows/dependabot-auto-merge.yml) | Merges Dependabot updates by policy once the other checks pass |
@@ -290,6 +292,20 @@ jobs:
 
 Workflow run history is never deleted: it is the audit trail of every deploy. Log
 retention is an organization setting.
+
+### sast
+
+**Every repository has it, new ones from day one.** Add it from the organization template
+(Actions → New workflow → SAST), which writes [`workflow-templates/sast.yml`](workflow-templates/sast.yml)
+to `.github/workflows/sast.yml`. Keep that file name: the security program's evidence
+(zarvhq/security, EVD-004) looks for it and for a successful run in the last 35 days, which
+the weekly scan guarantees. Frontends included: Semgrep covers JS, TS and Vue, and a secret
+in a frontend ends up in a public bundle.
+
+A pull request scans only what it adds (Semgrep against its base, Gitleaks over its
+commits), a push only before..after, and the weekly or manual run the whole tree and git
+history. Reports are the run's `sast-sarif` artifact. Keep `enforce: false` for the first
+month, then set `enforce: true`: a secret or an ERROR-severity Semgrep finding fails the job.
 
 ## Developing
 

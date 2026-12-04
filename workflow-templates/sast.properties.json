@@ -1,0 +1,6 @@
+{
+  "name": "SAST",
+  "description": "Semgrep and Gitleaks on every pull request and push, plus a weekly full scan (zarvhq/.github shared workflow).",
+  "iconName": "octicon shield-check",
+  "categories": ["Code Scanning"]
+}
