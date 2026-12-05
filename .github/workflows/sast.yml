@@ -116,7 +116,6 @@ jobs:
           path: |
             ${{ runner.temp }}/semgrep.sarif
             ${{ runner.temp }}/gitleaks.sarif
-          retention-days: 90
 
       - name: Count findings
         env:
