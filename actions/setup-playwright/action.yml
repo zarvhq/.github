@@ -1,0 +1,96 @@
+name: Set up Playwright Chromium with a main-only cache
+description: >
+  Installs Playwright's headless Chromium shell for the project's Playwright version and
+  restores it from a cache keyed on that version, so a lockfile bump that keeps the version
+  reuses it. Only a push to the default branch saves the cache, and every workflow of the
+  repository reads it. System packages come from apt only when the runner image lacks a
+  library the browser links against (the GitHub Ubuntu images ship them all), which skips
+  the slow apt-get update. Run it after the project's dependencies are installed.
+inputs:
+  working-directory:
+    description: Directory whose node_modules holds playwright or @playwright/test
+    default: .
+  version:
+    description: >
+      Playwright version to install without the project's node_modules (fetched with npx), for a
+      main-only job that warms the cache of jobs that never run on main. Empty: read it from
+      working-directory.
+    default: ""
+  save-cache:
+    description: "auto (push to the default branch only), true or false"
+    default: auto
+outputs:
+  version:
+    description: Playwright version
+    value: ${{ steps.key.outputs.version }}
+  cache-hit:
+    description: Whether the browser was restored from the cache
+    value: ${{ steps.save.outputs.cache-hit || steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SAVE: ${{ inputs.save-cache }}
+        EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "$SAVE" in
+          true) save=true ;;
+          false) save=false ;;
+          *) [ "$EVENT" = push ] && [ "$REF" = "refs/heads/${DEFAULT_BRANCH:-main}" ] && save=true || save=false ;;
+        esac
+        if [ -n "$VERSION" ]; then
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::version must be a semver, got: $VERSION"; exit 1; }
+          version=$VERSION; cli="npx --yes playwright@$VERSION"
+        else
+          version=$(npx --no-install playwright --version | awk '{print $2}')
+          [ -n "$version" ] || { echo "::error::playwright is not installed in ${PWD}"; exit 1; }
+          cli="npx --no-install playwright"
+        fi
+        {
+          echo "save=$save"
+          echo "version=$version"
+          echo "cli=$cli"
+          echo "path=${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"
+        } >> "$GITHUB_OUTPUT"
+
+    - id: save
+      if: steps.key.outputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.path }}
+        key: playwright-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.version }}
+
+    - id: restore
+      if: steps.key.outputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.path }}
+        key: playwright-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.version }}
+
+    # Headless runs use the shell, not the full browser (headed or channel: "chromium" would
+    # need it). install is a no-op when the cache already holds this version.
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BROWSERS: ${{ steps.key.outputs.path }}
+        CLI: ${{ steps.key.outputs.cli }}
+      run: |
+        set -euo pipefail
+        $CLI install --only-shell chromium
+        bin=$(find "$BROWSERS" -type f \( -name headless_shell -o -name chrome-headless-shell \) -perm -u+x | head -n1)
+        if [ -z "$bin" ]; then
+          echo "::warning::headless shell not found under $BROWSERS; installing system packages"
+          $CLI install-deps chromium
+        elif missing=$(ldd "$bin" | grep 'not found'); then
+          echo "missing libraries, installing system packages:"; echo "$missing"
+          $CLI install-deps chromium
+        else
+          echo "all libraries present, apt skipped"
+        fi
