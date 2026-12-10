@@ -62,6 +62,23 @@ jobs:
           pnpm-version: "10"
       - run: test "${{ steps.pnpm.outputs.package-manager }}" = pnpm && pnpm --version
 
+      - uses: ./actions/setup-node
+        with:
+          working-directory: tests/fixtures/playwright
+      - id: playwright
+        uses: ./actions/setup-playwright
+        with:
+          working-directory: tests/fixtures/playwright
+      - run: node launch.mjs && echo "playwright ${{ steps.playwright.outputs.version }}, cache hit ${{ steps.playwright.outputs.cache-hit }}"
+        working-directory: tests/fixtures/playwright
+      # Which fonts Chromium gets for the generic families (no fonts come from apt).
+      - run: fc-match sans-serif && fc-match serif && fc-match monospace
+      # The version input: no node_modules needed, and the cache step finds the shell above.
+      - uses: ./actions/setup-playwright
+        with:
+          version: ${{ steps.playwright.outputs.version }}
+          save-cache: "false"
+
       - uses: ./actions/seal
         with:
           tools-only: "true"

@@ -55,6 +55,7 @@ prod, Notify Slack.
 |---|---|
 | [`actions/setup-go`](actions/setup-go/action.yml) | Go plus module and build cache, saved from main only |
 | [`actions/setup-node`](actions/setup-node/action.yml) | Node (and pnpm), store cache saved from main only, dependency install |
+| [`actions/setup-playwright`](actions/setup-playwright/action.yml) | Playwright headless Chromium cached per Playwright version (saved from main only); apt only when the image lacks a library |
 | [`actions/docker-build`](actions/docker-build/action.yml) | Native Buildx build and push with the layer cache in the registry |
 | [`actions/seal`](actions/seal/action.yml) | Seals a Secret from `.github/sealed-secrets.yaml` (or installs kubeseal and yq only) |
 | [`actions/argocd-rollout`](actions/argocd-rollout/action.yml) | Argo CD sync and health wait through Cloudflare Access |
@@ -87,6 +88,30 @@ prod, Notify Slack.
     # pnpm-version: "10"        # only without a packageManager field
 - run: pnpm test
 ```
+
+### setup-playwright
+
+```yaml
+- uses: zarvhq/.github/actions/setup-node@v1
+- uses: zarvhq/.github/actions/setup-playwright@v1
+  # with:
+  #   working-directory: web
+- run: npx playwright test
+```
+
+A job that never runs on main never saves the cache. Warm it from a main-only job with the
+version from the lockfile, without installing the project:
+
+```yaml
+- uses: zarvhq/.github/actions/setup-playwright@v1
+  with:
+    version: 1.65.2
+```
+
+Installs the headless shell only (`--only-shell`): headed runs and `channel: "chromium"` need
+the full browser and are not covered. The fonts `install-deps` would add (CJK, Thai) are skipped
+with apt, so a suite that screenshots such text should run `playwright install-deps` itself.
+Chromium gets DejaVu for the generic families either way (fontconfig prefers it over Liberation).
 
 ### docker-build
 
